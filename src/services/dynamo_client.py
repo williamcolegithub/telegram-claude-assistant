@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,47 @@ def update_reminder_last_sent(user_id, data_type):
         UpdateExpression="SET last_sent = :ts",
         ExpressionAttributeValues={":ts": now},
     )
+
+
+def claim_reminder(user_id, data_type, expected_next_fire_at, attrs):
+    """Atomically take ownership of a due reminder by writing its next state.
+
+    The write only lands if next_fire_at still holds the value we read (or is
+    still absent, for a legacy row). The sender runs every minute, so a slow
+    run can overlap the next one; losing the condition means another run
+    already claimed this reminder.
+
+    Returns True when the claim succeeded, False when another run won it.
+    """
+    expr_parts = []
+    attr_names = {}
+    attr_values = {}
+
+    for i, (key, value) in enumerate(attrs.items()):
+        expr_parts.append(f"#c{i} = :c{i}")
+        attr_names[f"#c{i}"] = key
+        attr_values[f":c{i}"] = value
+
+    if expected_next_fire_at:
+        condition = "next_fire_at = :expected"
+        attr_values[":expected"] = expected_next_fire_at
+    else:
+        condition = "attribute_not_exists(next_fire_at)"
+
+    try:
+        _user_data_table().update_item(
+            Key={"phone_number": user_id, "data_type": data_type},
+            UpdateExpression="SET " + ", ".join(expr_parts),
+            ExpressionAttributeNames=attr_names,
+            ExpressionAttributeValues=attr_values,
+            ConditionExpression=condition,
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+
+    return True
 
 
 # ---------------------------------------------------------------------------

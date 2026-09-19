@@ -5,7 +5,7 @@ def test_get_tool_config_returns_valid_structure():
     config = get_tool_config()
     assert "tools" in config
     assert isinstance(config["tools"], list)
-    assert len(config["tools"]) == 18
+    assert len(config["tools"]) == 19
 
 
 def test_each_tool_has_required_fields():
@@ -28,6 +28,7 @@ def test_each_tool_has_required_fields():
         "get_today",
         "get_overview",
         "create_reminder",
+        "list_reminders",
         "delete_reminder",
     }
     actual_names = set()
@@ -61,3 +62,33 @@ def test_update_profile_has_no_required_fields():
     profile = next(t for t in config["tools"] if t["toolSpec"]["name"] == "update_profile")
     schema = profile["toolSpec"]["inputSchema"]["json"]
     assert "required" not in schema
+
+
+def _spec(name):
+    for tool in get_tool_config()["tools"]:
+        if tool["toolSpec"]["name"] == name:
+            return tool["toolSpec"]
+    raise AssertionError(f"no tool spec named {name}")
+
+
+def test_create_reminder_offers_three_schedules():
+    schema = _spec("create_reminder")["inputSchema"]["json"]
+    props = schema["properties"]
+    assert {"remind_at", "daily_at", "interval_hours"} <= set(props)
+    assert props["days_of_week"]["type"] == "array"
+    assert props["briefing"]["type"] == "boolean"
+    assert schema["required"] == ["description"]
+    # Claude must read the confirmed time back to the user.
+    assert "next_fire_local" in _spec("create_reminder")["description"]
+
+
+def test_delete_reminder_accepts_id_or_description():
+    schema = _spec("delete_reminder")["inputSchema"]["json"]
+    assert {"reminder_id", "description"} <= set(schema["properties"])
+    # Neither is required on its own; the executor validates that one is present.
+    assert "required" not in schema
+
+
+def test_list_reminders_takes_no_input():
+    schema = _spec("list_reminders")["inputSchema"]["json"]
+    assert schema["properties"] == {}

@@ -159,8 +159,8 @@ Resources:
         HourlySchedule:
           Type: Schedule
           Properties:
-            Schedule: cron(0 * * * ? *)
-            Description: "Run hourly so one-off reminders fire near their target time; recurring reminders self-throttle via interval_hours"
+            Schedule: rate(1 minute)
+            Description: "Run every minute so each reminder fires at its own next_fire_at instead of waiting for the top of the hour"
             Enabled: true
 
   # --- Telegram API Gateway ---

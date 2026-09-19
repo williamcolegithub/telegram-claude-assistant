@@ -17,6 +17,7 @@ from services.dynamo_client import (
     get_conversation_history,
     get_user_profile,
     get_active_reminders,
+    claim_reminder,
     update_reminder_last_sent,
     put_user_data,
     get_user_data,
@@ -285,3 +286,69 @@ def test_get_conversation_history_respects_limit(dynamodb_tables):
 
     history = get_conversation_history("+15551234567", limit=5)
     assert len(history) == 5
+
+
+# --- claim_reminder ---
+
+def test_claim_reminder_writes_new_state_when_fire_time_unchanged(dynamodb_tables):
+    put_user_data(
+        "+15551234567",
+        "reminder#abc",
+        active="true",
+        next_fire_at="2026-09-19T16:00:00+00:00",
+    )
+
+    claimed = claim_reminder(
+        "+15551234567",
+        "reminder#abc",
+        "2026-09-19T16:00:00+00:00",
+        {"next_fire_at": "2026-09-19T22:00:00+00:00", "schedule_kind": "interval"},
+    )
+
+    assert claimed is True
+    item = get_user_data("+15551234567", "reminder#abc")
+    assert item["next_fire_at"] == "2026-09-19T22:00:00+00:00"
+    assert item["schedule_kind"] == "interval"
+
+
+def test_claim_reminder_fails_when_another_run_already_moved_it(dynamodb_tables):
+    put_user_data(
+        "+15551234567",
+        "reminder#abc",
+        active="true",
+        next_fire_at="2026-09-19T22:00:00+00:00",
+    )
+
+    claimed = claim_reminder(
+        "+15551234567",
+        "reminder#abc",
+        "2026-09-19T16:00:00+00:00",
+        {"next_fire_at": "2026-09-19T22:00:00+00:00"},
+    )
+
+    assert claimed is False
+
+
+def test_claim_reminder_migrates_a_legacy_row_without_next_fire_at(dynamodb_tables):
+    put_user_data("+15551234567", "reminder", active="true", interval_hours=6)
+
+    claimed = claim_reminder(
+        "+15551234567",
+        "reminder",
+        None,
+        {"next_fire_at": "2026-09-19T22:00:00+00:00", "briefing": "true"},
+    )
+
+    assert claimed is True
+    item = get_user_data("+15551234567", "reminder")
+    assert item["briefing"] == "true"
+
+
+def test_claim_reminder_rejects_a_legacy_claim_once_migrated(dynamodb_tables):
+    put_user_data(
+        "+15551234567", "reminder", active="true", next_fire_at="2026-09-19T22:00:00+00:00"
+    )
+
+    assert claim_reminder(
+        "+15551234567", "reminder", None, {"next_fire_at": "2026-09-20T04:00:00+00:00"}
+    ) is False
