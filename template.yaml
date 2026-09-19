@@ -16,6 +16,10 @@ Parameters:
   BedrockModelId:
     Type: String
     Default: us.anthropic.claude-sonnet-4-6
+  AllowedTelegramChatIds:
+    Type: String
+    Default: ""
+    Description: Comma-separated Telegram chat IDs allowed to talk to the bot (empty allows all)
 Globals:
   Function:
     Runtime: python3.12
@@ -179,6 +183,8 @@ Resources:
       Environment:
         Variables:
           TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+          TELEGRAM_WEBHOOK_SECRET: "{{resolve:ssm:/sms-assistant/telegram-webhook-secret}}"
+          TELEGRAM_ALLOWED_CHAT_IDS: !Ref AllowedTelegramChatIds
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref ConversationsTable

@@ -45,6 +45,31 @@ def test_parse_telegram_webhook_dict_body():
     assert result["message_text"] == "Hi there"
 
 
+def test_parse_telegram_webhook_ignores_headers():
+    """Headers (including the secret token) are not part of the parsed message."""
+    event = {
+        "headers": {"x-telegram-bot-api-secret-token": "test-webhook-secret"},
+        "body": json.dumps({
+            "update_id": 123456789,
+            "message": {
+                "message_id": 42,
+                "from": {"id": 987654321, "first_name": "Sam"},
+                "chat": {"id": 987654321, "type": "private"},
+                "date": 1708790400,
+                "text": "Hello bot!",
+            },
+        }),
+    }
+
+    result = parse_telegram_webhook(event)
+
+    assert result == {
+        "user_id": "tg:987654321",
+        "chat_id": "987654321",
+        "message_text": "Hello bot!",
+    }
+
+
 def test_parse_telegram_webhook_no_text():
     """Non-text updates (e.g., photo) should return empty text."""
     event = {
