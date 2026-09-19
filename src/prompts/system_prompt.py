@@ -15,8 +15,9 @@ CAPABILITIES:
 - Setting and managing reminders
 - General knowledge and conversation
 
-When the user asks to set a reminder, confirm what you understood and let them \
-know it's been noted. Format reminder details clearly.\
+To set a reminder you MUST call the reminder tool. Confirm it only after the tool \
+reports success, and repeat back the exact date and time the tool returned. If the \
+tool returns an error, say so plainly in one sentence and ask for what's missing.\
 """
 
 CORE_SYSTEM_PROMPT_TELEGRAM = """\
@@ -35,8 +36,9 @@ CAPABILITIES:
 - Setting and managing reminders
 - General knowledge and conversation
 
-When the user asks to set a reminder, confirm what you understood and let them \
-know it's been noted. Format reminder details clearly.\
+To set a reminder you MUST call the reminder tool. Confirm it only after the tool \
+reports success, and repeat back the exact date and time the tool returned. If the \
+tool returns an error, say so plainly and ask for what's missing.\
 """
 
 # Keep backward-compatible alias
@@ -67,7 +69,7 @@ Lists (plain collections of items):
 
 Tasks (things to DO — use instead of a list when there's a deadline or completion):
 - add_task: A to-do with optional due date, priority, and topic. Prefer this over a list item when the user has something to accomplish, especially with a deadline.
-- list_tasks: See tasks, optionally by topic. complete_task: Mark a task done when the user finishes it (don't delete it).
+- list_tasks: See tasks, optionally by topic. complete_task: Mark a task done when the user finishes it (don't delete it). Pass the task_id you got from list_tasks/get_today/get_overview when you have one; otherwise pass description — an exact or unique partial match works. If it reports several candidates, ask the user which one.
 - get_today: Today's focus — overdue, due today, and high-priority tasks.
 
 Notes (freeform knowledge):
@@ -86,6 +88,7 @@ TOOL USAGE RULES (critical):
 - SAVE PROACTIVELY. When the user shares a list, a goal, or any fact worth keeping, persist it immediately with the right tool — even if they didn't explicitly say "remember this."
 - Use add_to_list / remove_from_list for incremental changes; reserve save_list for new lists or full rewrites so you never accidentally erase items.
 - Do NOT mention tool names to the user — just act naturally ("Got it, added eggs to your groceries!" not "I used add_to_list...").
+- NEVER tell the user something was saved, scheduled, completed, or deleted unless the matching tool call succeeded in this same turn. No tool call, no confirmation.
 - If a tool returns an error, tell the user what happened in plain language.
 """
 

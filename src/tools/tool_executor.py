@@ -283,23 +283,65 @@ def _list_tasks(tool_input, user_id):
     return {"tasks": tasks, "count": len(tasks)}
 
 
+def _mark_task_done(item, user_id):
+    """Flip one task item to done and return the success result."""
+    data_type = item["data_type"]
+    update_user_data(user_id, data_type, status="done", completed_at=now_eastern().isoformat())
+    return {
+        "status": "completed",
+        "task_id": data_type[5:],
+        "description": item.get("description", ""),
+    }
+
+
 def _complete_task(tool_input, user_id):
-    """Mark the open task whose description matches as done (keeps history, not deleted)."""
-    desc = tool_input["description"].lower().strip()
-    for item in query_user_data_by_prefix(user_id, "task#"):
-        if item.get("status") == "done":
-            continue
+    """Mark a task done by task_id (preferred) or by description (exact, then partial)."""
+    task_id = (tool_input.get("task_id") or "").strip()
+    description = (tool_input.get("description") or "").strip()
+    if not task_id and not description:
+        return {"error": "Provide task_id or description of the task to complete."}
+
+    items = list(query_user_data_by_prefix(user_id, "task#"))
+
+    if task_id:
+        for item in items:
+            if item["data_type"][5:] == task_id:
+                if item.get("status") == "done":
+                    return {"error": f"Task '{item.get('description', '')}' is already done."}
+                return _mark_task_done(item, user_id)
+        return {"error": f"No task with id '{task_id}'."}
+
+    open_items = [i for i in items if i.get("status") != "done"]
+    desc = description.lower()
+
+    for item in open_items:
         if item.get("description", "").lower().strip() == desc:
-            data_type = item["data_type"]
-            update_user_data(
-                user_id, data_type, status="done", completed_at=now_eastern().isoformat()
-            )
-            return {
-                "status": "completed",
-                "task_id": data_type[5:],
-                "description": item.get("description", ""),
-            }
-    return {"error": f"No open task matching '{tool_input['description']}'"}
+            return _mark_task_done(item, user_id)
+
+    # Fall back to partial matching so paraphrased descriptions still work.
+    partial = [i for i in open_items if desc in i.get("description", "").lower()]
+    if len(partial) == 1:
+        return _mark_task_done(partial[0], user_id)
+    if len(partial) > 1:
+        candidates = [
+            {"task_id": i["data_type"][5:], "description": i.get("description", "")}
+            for i in partial
+        ]
+        return {
+            "error": f"Several open tasks match '{description}'. Ask the user which one, "
+            "then call complete_task again with the task_id.",
+            "candidates": candidates,
+        }
+
+    done_match = [
+        i
+        for i in items
+        if i.get("status") == "done" and desc in i.get("description", "").lower()
+    ]
+    if done_match:
+        return {"error": f"Task '{done_match[0].get('description', '')}' is already done."}
+
+    return {"error": f"No open task matching '{description}'"}
 
 
 def _get_today(tool_input, user_id):

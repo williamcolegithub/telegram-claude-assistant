@@ -314,19 +314,26 @@ def get_tool_config():
                 "toolSpec": {
                     "name": "complete_task",
                     "description": (
-                        "Mark a task as done by its description. Keeps it as history rather than "
-                        "deleting it. Use when the user says they finished or completed something."
+                        "Mark a task as done. Keeps it as history rather than deleting it. Use "
+                        "when the user says they finished or completed something. Pass task_id "
+                        "when you have one from list_tasks, get_today, or get_overview; otherwise "
+                        "pass description. At least one is required. If several open tasks match "
+                        "the description, the result lists the candidates — ask the user which "
+                        "one, then call again with its task_id."
                     ),
                     "inputSchema": {
                         "json": {
                             "type": "object",
                             "properties": {
+                                "task_id": {
+                                    "type": "string",
+                                    "description": "Identifier of the task to complete. Preferred when known.",
+                                },
                                 "description": {
                                     "type": "string",
-                                    "description": "Description of the task that was completed (must match an open task).",
+                                    "description": "Description of the completed task. Matched exactly, or as a unique partial match.",
                                 },
                             },
-                            "required": ["description"],
                         }
                     },
                 }

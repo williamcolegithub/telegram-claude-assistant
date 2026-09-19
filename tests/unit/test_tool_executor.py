@@ -300,6 +300,65 @@ def test_complete_task_not_found(dynamodb_tables):
     assert "error" in result
 
 
+def test_complete_task_by_task_id(dynamodb_tables):
+    created = execute_tool("add_task", {"description": "Finish kit"}, USER_ID)
+    result = execute_tool("complete_task", {"task_id": created["task_id"]}, USER_ID)
+    assert result["status"] == "completed"
+    assert result["task_id"] == created["task_id"]
+    assert result["description"] == "Finish kit"
+
+
+def test_complete_task_unknown_task_id(dynamodb_tables):
+    result = execute_tool("complete_task", {"task_id": "nope1234"}, USER_ID)
+    assert "no task with id" in result["error"].lower()
+
+
+def test_complete_task_already_done_by_task_id(dynamodb_tables):
+    created = execute_tool("add_task", {"description": "Finish kit"}, USER_ID)
+    execute_tool("complete_task", {"task_id": created["task_id"]}, USER_ID)
+    result = execute_tool("complete_task", {"task_id": created["task_id"]}, USER_ID)
+    assert "already done" in result["error"]
+
+
+def test_complete_task_already_done_by_description(dynamodb_tables):
+    execute_tool("add_task", {"description": "Finish kit"}, USER_ID)
+    execute_tool("complete_task", {"description": "Finish kit"}, USER_ID)
+    result = execute_tool("complete_task", {"description": "Finish kit"}, USER_ID)
+    assert "already done" in result["error"]
+
+
+def test_complete_task_exact_match_wins_over_substring(dynamodb_tables):
+    exact = execute_tool("add_task", {"description": "Run"}, USER_ID)
+    execute_tool("add_task", {"description": "Run the RVC training job"}, USER_ID)
+    result = execute_tool("complete_task", {"description": "run"}, USER_ID)
+    assert result["task_id"] == exact["task_id"]
+
+
+def test_complete_task_unique_substring(dynamodb_tables):
+    created = execute_tool("add_task", {"description": "Train the RVC model"}, USER_ID)
+    execute_tool("add_task", {"description": "Buy groceries"}, USER_ID)
+    result = execute_tool("complete_task", {"description": "rvc model"}, USER_ID)
+    assert result["status"] == "completed"
+    assert result["task_id"] == created["task_id"]
+
+
+def test_complete_task_ambiguous_substring_lists_candidates(dynamodb_tables):
+    one = execute_tool("add_task", {"description": "Train the RVC model"}, USER_ID)
+    two = execute_tool("add_task", {"description": "Train the vocoder"}, USER_ID)
+    result = execute_tool("complete_task", {"description": "train"}, USER_ID)
+    assert "error" in result
+    ids = {c["task_id"] for c in result["candidates"]}
+    assert ids == {one["task_id"], two["task_id"]}
+    assert all(c["description"] for c in result["candidates"])
+    # Nothing was completed while ambiguous.
+    assert execute_tool("list_tasks", {}, USER_ID)["count"] == 2
+
+
+def test_complete_task_requires_an_identifier(dynamodb_tables):
+    result = execute_tool("complete_task", {}, USER_ID)
+    assert "error" in result
+
+
 def test_get_today_buckets(dynamodb_tables):
     put_user_data(USER_ID, "task#a", description="Overdue", due="2020-01-01", priority="normal", status="open")
     put_user_data(USER_ID, "task#b", description="Today", due="2026-06-25", priority="normal", status="open")

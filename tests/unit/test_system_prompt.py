@@ -1,0 +1,63 @@
+import pytest
+
+from prompts.system_prompt import (
+    CORE_SYSTEM_PROMPT_SMS,
+    CORE_SYSTEM_PROMPT_TELEGRAM,
+    TOOLS_DESCRIPTION,
+    build_system_prompt,
+)
+
+CORE_PROMPTS = [CORE_SYSTEM_PROMPT_SMS, CORE_SYSTEM_PROMPT_TELEGRAM]
+
+
+@pytest.mark.parametrize("prompt", CORE_PROMPTS)
+def test_core_prompts_drop_fake_confirmation(prompt):
+    assert "it's been noted" not in prompt
+
+
+@pytest.mark.parametrize("prompt", CORE_PROMPTS)
+def test_core_prompts_require_tool_before_confirming(prompt):
+    assert "MUST call the reminder tool" in prompt
+    assert "only after the tool reports success" in prompt
+    assert "exact date and time the tool returned" in prompt
+
+
+def test_sms_prompt_still_forbids_markdown_and_emoji():
+    assert "No markdown" in CORE_SYSTEM_PROMPT_SMS
+    assert "no emoji" in CORE_SYSTEM_PROMPT_SMS
+
+
+def test_telegram_prompt_still_allows_markdown_and_emoji():
+    assert "Markdown formatting is allowed" in CORE_SYSTEM_PROMPT_TELEGRAM
+    assert "Emoji are welcome" in CORE_SYSTEM_PROMPT_TELEGRAM
+
+
+def test_tool_usage_rules_forbid_unconfirmed_claims():
+    assert (
+        "NEVER tell the user something was saved, scheduled, completed, or deleted "
+        "unless the matching tool call succeeded in this same turn." in TOOLS_DESCRIPTION
+    )
+
+
+def test_tasks_line_documents_complete_task_matching():
+    assert "Pass the task_id you got from list_tasks/get_today/get_overview" in TOOLS_DESCRIPTION
+    assert "unique partial match" in TOOLS_DESCRIPTION
+
+
+def test_build_system_prompt_includes_date_tools_and_profile():
+    prompt = build_system_prompt(
+        {"name": "Sam", "preferences": "short answers", "goals": "run a 5k"}
+    )
+    assert "CURRENT DATE/TIME (US Eastern):" in prompt
+    assert "TOOLS:" in prompt
+    assert "USER CONTEXT:" in prompt
+    assert "User's name: Sam" in prompt
+    assert "User preferences: short answers" in prompt
+    assert "User goals: run a 5k" in prompt
+
+
+def test_build_system_prompt_picks_channel_prompt():
+    assert build_system_prompt(channel="telegram").startswith(
+        "You are a helpful Telegram assistant."
+    )
+    assert build_system_prompt().startswith("You are a helpful SMS assistant.")

@@ -61,3 +61,13 @@ def test_update_profile_has_no_required_fields():
     profile = next(t for t in config["tools"] if t["toolSpec"]["name"] == "update_profile")
     schema = profile["toolSpec"]["inputSchema"]["json"]
     assert "required" not in schema
+
+
+def test_complete_task_accepts_task_id_or_description():
+    """complete_task should take either identifier, with neither required on its own."""
+    config = get_tool_config()
+    complete = next(t for t in config["tools"] if t["toolSpec"]["name"] == "complete_task")
+    schema = complete["toolSpec"]["inputSchema"]["json"]
+    assert "task_id" in schema["properties"]
+    assert "description" in schema["properties"]
+    assert "required" not in schema
