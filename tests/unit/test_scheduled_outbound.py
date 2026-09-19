@@ -266,6 +266,32 @@ def test_successful_send_clears_a_previous_attempt_count():
     assert h.update.call_args[1]["attempts"] == 0
 
 
+def test_missed_interval_slot_is_not_caught_up_during_quiet_hours():
+    # Slot was 21:00 Eastern; the sender first sees it at 03:00 Eastern.
+    missed = _reminder(
+        schedule_kind="interval", interval_hours=6, briefing="false",
+        next_fire_at=_eastern(2026, 9, 18, 21, 0).astimezone(timezone.utc).isoformat(),
+    )
+    with harness([missed], now=_eastern(2026, 9, 19, 3, 0).astimezone(timezone.utc)) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 0
+    h.claim.assert_not_called()
+    h.sms.assert_not_called()
+
+    # At 07:00 Eastern quiet hours are over and it goes out.
+    with harness([missed], now=_eastern(2026, 9, 19, 7, 0).astimezone(timezone.utc)) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+
+
+def test_one_off_reminder_still_fires_during_quiet_hours():
+    # The user chose this time explicitly, so quiet hours do not apply.
+    early = _reminder(
+        schedule_kind="once", remind_at="2026-09-19T05:30", one_off="true", briefing="false",
+        next_fire_at=_eastern(2026, 9, 19, 5, 30).astimezone(timezone.utc).isoformat(),
+    )
+    with harness([early], now=_eastern(2026, 9, 19, 5, 30).astimezone(timezone.utc)) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+
+
 def test_history_write_failing_after_delivery_does_not_trigger_a_resend():
     due = _reminder(
         schedule_kind="interval", interval_hours=6, briefing="false",

@@ -14,6 +14,7 @@ from services.sms_client import send_sms
 from services.telegram_client import send_telegram_message
 from prompts.system_prompt import build_reminder_prompt
 from utils.clock import (
+    in_quiet_hours,
     now_utc,
     reminder_is_briefing,
     reminder_schedule_kind,
@@ -61,6 +62,12 @@ def _process_reminder(reminder, now):
     """Send one due reminder. Returns True when a message went out."""
     fire_at = reminder_fire_time(reminder, now)
     if fire_at is None or now < fire_at:
+        return False
+
+    # Interval slots are never scheduled inside quiet hours, but a slot missed
+    # earlier (first run after a deploy, an outage) would otherwise be caught
+    # up the moment we see it — even at 3 AM. Hold it until quiet hours end.
+    if reminder_schedule_kind(reminder) == "interval" and in_quiet_hours(now):
         return False
 
     user_id = reminder["phone_number"]
