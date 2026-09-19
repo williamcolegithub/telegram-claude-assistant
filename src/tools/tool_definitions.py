@@ -353,9 +353,12 @@ def get_tool_config():
                 "toolSpec": {
                     "name": "create_reminder",
                     "description": (
-                        "Create a proactive reminder. Use interval_hours for a RECURRING reminder "
-                        "(e.g. 24 = daily), OR remind_at for a ONE-OFF reminder at a specific time. "
-                        "Provide exactly one of the two."
+                        "Create a proactive reminder. Provide EXACTLY ONE schedule field: "
+                        "remind_at for a one-off at a specific date and time; daily_at for "
+                        "every day at a local time (optionally narrowed with days_of_week); "
+                        "interval_hours for every N hours. The result includes next_fire_local "
+                        "— repeat that exact time back to the user when you confirm the "
+                        "reminder, so they can correct it if it's wrong."
                     ),
                     "inputSchema": {
                         "json": {
@@ -365,13 +368,26 @@ def get_tool_config():
                                     "type": "string",
                                     "description": "What to remind the user about.",
                                 },
-                                "interval_hours": {
-                                    "type": "number",
-                                    "description": "For recurring reminders: hours between sends (e.g. 24 daily, 168 weekly).",
-                                },
                                 "remind_at": {
                                     "type": "string",
-                                    "description": "For one-off reminders: ISO datetime (YYYY-MM-DDTHH:MM, US Eastern). Convert relative times using the current date/time in the system prompt.",
+                                    "description": "One-off reminder: YYYY-MM-DDTHH:MM in US Eastern. Convert relative times ('tomorrow at 7', 'in 2 hours') using the current date/time in the system prompt. Must be in the future.",
+                                },
+                                "daily_at": {
+                                    "type": "string",
+                                    "description": "Recurring reminder: HH:MM 24-hour local time in US Eastern (e.g. '07:30'). Fires at that time every day.",
+                                },
+                                "days_of_week": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Only with daily_at: limit which days it fires, as 'mon','tue','wed','thu','fri','sat','sun'.",
+                                },
+                                "interval_hours": {
+                                    "type": "number",
+                                    "description": "Recurring reminder: hours between sends (minimum 0.25). The first send is one interval from now. Prefer daily_at when the user names a time of day.",
+                                },
+                                "briefing": {
+                                    "type": "boolean",
+                                    "description": "Set true only when the user asks for a briefing or check-in that should review their tasks, lists, and notes. Leave it off for ordinary nudges like 'lift weights'.",
                                 },
                             },
                             "required": ["description"],
@@ -381,21 +397,38 @@ def get_tool_config():
             },
             {
                 "toolSpec": {
+                    "name": "list_reminders",
+                    "description": (
+                        "List the user's active reminders with their reminder_id, description, "
+                        "schedule, and next fire time in US Eastern. Call this when the user asks "
+                        "what reminders they have, and before deleting one you can't identify."
+                    ),
+                    "inputSchema": {"json": {"type": "object", "properties": {}}},
+                }
+            },
+            {
+                "toolSpec": {
                     "name": "delete_reminder",
                     "description": (
-                        "Delete (deactivate) a reminder by its description. "
-                        "Finds the matching active reminder and marks it inactive."
+                        "Delete (deactivate) a reminder. Pass reminder_id when you have it "
+                        "(from list_reminders or get_overview) — that is always unambiguous. "
+                        "Otherwise pass description, which matches exactly or as a unique "
+                        "partial match; if several reminders match you get the candidates back, "
+                        "so ask the user which one and retry with its reminder_id."
                     ),
                     "inputSchema": {
                         "json": {
                             "type": "object",
                             "properties": {
+                                "reminder_id": {
+                                    "type": "string",
+                                    "description": "The id of the reminder to delete. Preferred.",
+                                },
                                 "description": {
                                     "type": "string",
-                                    "description": "Description of the reminder to delete (must match an active reminder).",
+                                    "description": "All or part of the reminder's description, if you don't have its id.",
                                 },
                             },
-                            "required": ["description"],
                         }
                     },
                 }

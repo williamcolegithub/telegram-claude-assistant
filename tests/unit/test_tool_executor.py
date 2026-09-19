@@ -1,4 +1,7 @@
 import os
+from datetime import timedelta
+from decimal import Decimal
+
 import boto3
 import pytest
 from unittest.mock import patch
@@ -13,6 +16,7 @@ os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"
 from moto import mock_aws
 from tools.tool_executor import execute_tool
 from services.dynamo_client import get_user_data, put_user_data
+from utils.clock import DAYS_OF_WEEK, EASTERN, now_eastern, parse_eastern, parse_utc
 
 
 @pytest.fixture
@@ -203,10 +207,13 @@ def test_get_overview(dynamodb_tables):
     assert result["profile"]["goals"] == "Run a marathon"
     assert len(result["lists"]) == 1 and result["lists"][0]["name"] == "groceries"
     assert len(result["notes"]) == 1 and result["notes"][0]["topic"] == "marathon"
-    assert len(result["reminders"]) == 1 and result["reminders"][0]["description"] == "Hydrate"
-    # interval_hours comes back from DynamoDB as Decimal; must be a JSON-serializable native int
-    assert result["reminders"][0]["interval_hours"] == 24
-    assert isinstance(result["reminders"][0]["interval_hours"], int)
+    assert len(result["reminders"]) == 1
+    reminder = result["reminders"][0]
+    assert reminder["description"] == "Hydrate"
+    # Same view as list_reminders, so the overview can identify a reminder.
+    assert reminder["reminder_id"] == "abc"
+    assert reminder["schedule"] == "every 24 hours"
+    assert reminder["next_fire_local"].endswith("US Eastern")
 
 
 # --- update_profile ---
@@ -376,34 +383,109 @@ def test_get_today_buckets(dynamodb_tables):
 
 # --- create_reminder ---
 
-def test_create_reminder(dynamodb_tables):
+def test_create_reminder_interval(dynamodb_tables):
     result = execute_tool(
         "create_reminder",
         {"description": "Drink water", "interval_hours": 2},
         USER_ID,
     )
     assert result["status"] == "created"
-    assert "reminder_id" in result
+    assert result["schedule_kind"] == "interval"
     assert result["description"] == "Drink water"
+    assert result["next_fire_local"].endswith("US Eastern")
 
-    # Verify it's in DynamoDB
-    data_type = f"reminder#{result['reminder_id']}"
-    item = get_user_data(USER_ID, data_type)
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
     assert item["active"] == "true"
-    assert item["description"] == "Drink water"
     assert item["interval_hours"] == 2
+    # DynamoDB rejects floats, so fractional intervals must round-trip as Decimal.
+    assert isinstance(item["interval_hours"], Decimal)
+    assert item["briefing"] == "false"
+    assert item["next_fire_at"] == result["next_fire_at"]
+
+
+def test_create_reminder_fractional_interval(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder", {"description": "Stretch", "interval_hours": 0.5}, USER_ID
+    )
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+    assert item["interval_hours"] == Decimal("0.5")
+
+
+def test_create_reminder_rejects_too_short_interval(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder", {"description": "Blink", "interval_hours": 0.1}, USER_ID
+    )
+    assert "error" in result
 
 
 def test_create_reminder_one_off(dynamodb_tables):
+    future = (now_eastern() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M")
+    result = execute_tool(
+        "create_reminder", {"description": "Call client", "remind_at": future}, USER_ID
+    )
+    assert result["schedule_kind"] == "once"
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+    assert item["remind_at"] == future
+    assert item["one_off"] == "true"
+    # remind_at is Eastern local, so the stored UTC instant carries the offset.
+    assert parse_eastern(future).isoformat() == item["next_fire_at"]
+
+
+def test_create_reminder_rejects_past_remind_at(dynamodb_tables):
+    past = (now_eastern() - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+    result = execute_tool(
+        "create_reminder", {"description": "Too late", "remind_at": past}, USER_ID
+    )
+    assert "error" in result
+    # The current Eastern time is included so Claude can correct itself.
+    assert "US Eastern" in result["error"]
+
+
+def test_create_reminder_rejects_bad_remind_at_format(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder", {"description": "Nope", "remind_at": "next tuesday"}, USER_ID
+    )
+    assert "error" in result
+
+
+def test_create_reminder_daily(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder", {"description": "Vitamins", "daily_at": "08:00"}, USER_ID
+    )
+    assert result["schedule_kind"] == "daily"
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+    assert item["time_of_day"] == "08:00"
+    assert "days_of_week" not in item
+    assert parse_utc(item["next_fire_at"]).astimezone(EASTERN).strftime("%H:%M") == "08:00"
+    assert "08:00 AM US Eastern" in result["next_fire_local"]
+
+
+def test_create_reminder_daily_with_days(dynamodb_tables):
     result = execute_tool(
         "create_reminder",
-        {"description": "Call client", "remind_at": "2026-06-26T09:00"},
+        {"description": "Gym", "daily_at": "06:30", "days_of_week": ["Mon", "wed"]},
         USER_ID,
     )
-    assert result["status"] == "created"
     item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
-    assert item["remind_at"] == "2026-06-26T09:00"
-    assert item["one_off"] == "true"
+    assert item["days_of_week"] == ["mon", "wed"]
+    weekday = parse_utc(item["next_fire_at"]).astimezone(EASTERN).weekday()
+    assert DAYS_OF_WEEK[weekday] in ("mon", "wed")
+
+
+def test_create_reminder_rejects_unknown_day(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "Gym", "daily_at": "06:30", "days_of_week": ["moonday"]},
+        USER_ID,
+    )
+    assert "error" in result
+
+
+def test_create_reminder_rejects_bad_daily_at(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder", {"description": "Gym", "daily_at": "6am"}, USER_ID
+    )
+    assert "error" in result
 
 
 def test_create_reminder_requires_schedule(dynamodb_tables):
@@ -411,25 +493,111 @@ def test_create_reminder_requires_schedule(dynamodb_tables):
     assert "error" in result
 
 
-# --- delete_reminder ---
+def test_create_reminder_rejects_two_schedules(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "vague", "daily_at": "08:00", "interval_hours": 6},
+        USER_ID,
+    )
+    assert "error" in result
 
-def test_delete_reminder(dynamodb_tables):
+
+def test_create_reminder_briefing_flag(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "Morning briefing", "daily_at": "07:00", "briefing": True},
+        USER_ID,
+    )
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+    assert item["briefing"] == "true"
+
+
+# --- list_reminders ---
+
+def test_list_reminders(dynamodb_tables):
     put_user_data(
         USER_ID,
         "reminder#abc12345",
         active="true",
         description="Drink water",
+        schedule_kind="daily",
+        time_of_day="09:00",
+        next_fire_at="2026-09-20T13:00:00+00:00",
     )
+    put_user_data(USER_ID, "reminder#dead", active="false", description="Old one")
+
+    result = execute_tool("list_reminders", {}, USER_ID)
+    assert result["count"] == 1
+    assert result["reminders"][0] == {
+        "reminder_id": "abc12345",
+        "description": "Drink water",
+        "schedule": "daily at 09:00",
+        "next_fire_local": "Sunday 2026-09-20 09:00 AM US Eastern",
+    }
+
+
+def test_list_reminders_includes_legacy_row(dynamodb_tables):
+    put_user_data(
+        USER_ID, "reminder", active="true", description="Daily briefing:", interval_hours=6
+    )
+    result = execute_tool("list_reminders", {}, USER_ID)
+    assert result["count"] == 1
+    assert result["reminders"][0]["reminder_id"] == "reminder"
+    assert result["reminders"][0]["schedule"] == "every 6 hours"
+
+
+# --- delete_reminder ---
+
+def test_delete_reminder_by_description(dynamodb_tables):
+    put_user_data(USER_ID, "reminder#abc12345", active="true", description="Drink water")
 
     result = execute_tool("delete_reminder", {"description": "Drink water"}, USER_ID)
     assert result["status"] == "deleted"
+    assert result["reminder_id"] == "abc12345"
+    assert get_user_data(USER_ID, "reminder#abc12345")["active"] == "false"
 
-    item = get_user_data(USER_ID, "reminder#abc12345")
-    assert item["active"] == "false"
+
+def test_delete_reminder_by_id(dynamodb_tables):
+    put_user_data(USER_ID, "reminder#abc12345", active="true", description="\U0001F4A7 Drink water")
+
+    result = execute_tool("delete_reminder", {"reminder_id": "abc12345"}, USER_ID)
+    assert result["status"] == "deleted"
+    assert get_user_data(USER_ID, "reminder#abc12345")["active"] == "false"
+
+
+def test_delete_reminder_by_substring(dynamodb_tables):
+    put_user_data(USER_ID, "reminder#abc12345", active="true", description="\U0001F4A7 Drink water now")
+
+    result = execute_tool("delete_reminder", {"description": "drink water"}, USER_ID)
+    assert result["status"] == "deleted"
+
+
+def test_delete_reminder_ambiguous_returns_candidates(dynamodb_tables):
+    put_user_data(USER_ID, "reminder#aaa", active="true", description="Drink water now")
+    put_user_data(USER_ID, "reminder#bbb", active="true", description="Drink water later")
+
+    result = execute_tool("delete_reminder", {"description": "drink water"}, USER_ID)
+    assert "error" in result
+    assert {c["reminder_id"] for c in result["candidates"]} == {"aaa", "bbb"}
+    # Nothing is deactivated when the match is ambiguous.
+    assert get_user_data(USER_ID, "reminder#aaa")["active"] == "true"
+
+
+def test_delete_reminder_exact_match_wins_over_substring(dynamodb_tables):
+    put_user_data(USER_ID, "reminder#aaa", active="true", description="Run")
+    put_user_data(USER_ID, "reminder#bbb", active="true", description="Run a marathon")
+
+    result = execute_tool("delete_reminder", {"description": "run"}, USER_ID)
+    assert result["reminder_id"] == "aaa"
 
 
 def test_delete_reminder_not_found(dynamodb_tables):
     result = execute_tool("delete_reminder", {"description": "nonexistent"}, USER_ID)
+    assert "error" in result
+
+
+def test_delete_reminder_requires_an_argument(dynamodb_tables):
+    result = execute_tool("delete_reminder", {}, USER_ID)
     assert "error" in result
 
 

@@ -1,7 +1,7 @@
 import logging
-from datetime import datetime, timezone
 
 from services.dynamo_client import (
+    claim_reminder,
     get_active_reminders,
     get_conversation_history,
     get_user_profile,
@@ -9,66 +9,152 @@ from services.dynamo_client import (
     update_reminder_last_sent,
     update_user_data,
 )
-from services.bedrock_client import converse
+from services.bedrock_client import FALLBACK_MESSAGE, converse
 from services.sms_client import send_sms
 from services.telegram_client import send_telegram_message
 from prompts.system_prompt import build_reminder_prompt
+from utils.clock import (
+    now_utc,
+    reminder_is_briefing,
+    reminder_schedule_kind,
+    next_fire_after_send,
+    reminder_fire_time,
+)
 from utils.conversation import trim_conversation_history
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-# Minimum hours between reminder sends
-MIN_HOURS_BETWEEN_SENDS = 1
+# Failed sends are retried on later runs; after this many the reminder is parked.
+MAX_SEND_ATTEMPTS = 3
 
 
 def lambda_handler(event, context):
     """Handle scheduled EventBridge trigger to send proactive reminders.
 
-    Flow: query active reminders -> check if due -> load user context ->
-          generate personalized message -> send via correct channel
+    Runs every minute. Flow: query active reminders -> check if due ->
+    claim the reminder atomically -> generate a message -> send it on the
+    user's channel. One reminder failing never stops the others.
     """
     reminders = get_active_reminders()
     logger.info("Found %d active reminders", len(reminders))
 
-    now = datetime.now(timezone.utc)
+    now = now_utc()
     sent_count = 0
 
     for reminder in reminders:
-        if not _is_due(reminder, now):
-            continue
-
-        user_id = reminder["phone_number"]
-        channel = "telegram" if user_id.startswith("tg:") else "sms"
-
-        # Build context-rich prompt
-        system_prompt = _build_context_prompt(reminder, user_id, channel)
-
-        # Generate a personalized reminder message
-        messages = [
-            {"role": "user", "content": [{"text": "Send the reminder now."}]}
-        ]
-        message = converse(system_prompt, messages)
-
-        # Route to the correct channel
-        if channel == "telegram":
-            chat_id = user_id[3:]  # strip "tg:" prefix
-            send_telegram_message(chat_id, message)
-        else:
-            send_sms(user_id, message)
-
-        save_message(user_id, "assistant", message)
-        update_reminder_last_sent(user_id, reminder["data_type"])
-
-        # One-off reminders fire once, then deactivate.
-        if reminder.get("one_off") == "true":
-            update_user_data(user_id, reminder["data_type"], active="false")
-
-        logger.info("Reminder sent to %s via %s: %s", user_id, channel, message[:50])
-        sent_count += 1
+        try:
+            if _process_reminder(reminder, now):
+                sent_count += 1
+        except Exception:
+            logger.exception(
+                "Reminder loop error for %s/%s",
+                reminder.get("phone_number"),
+                reminder.get("data_type"),
+            )
 
     logger.info("Sent %d reminders", sent_count)
     return {"statusCode": 200, "remindersSent": sent_count}
+
+
+def _process_reminder(reminder, now):
+    """Send one due reminder. Returns True when a message went out."""
+    fire_at = reminder_fire_time(reminder, now)
+    if fire_at is None or now < fire_at:
+        return False
+
+    user_id = reminder["phone_number"]
+    data_type = reminder["data_type"]
+    expected = reminder.get("next_fire_at")
+
+    # Write the post-send state first, conditional on nothing else having
+    # claimed this reminder. Legacy rows are migrated by this same write.
+    next_fire = next_fire_after_send(reminder, now, fire_at)
+    new_state = {
+        "schedule_kind": reminder_schedule_kind(reminder),
+        "briefing": "true" if reminder_is_briefing(reminder) else "false",
+    }
+    if next_fire is None:
+        new_state["active"] = "false"
+        new_state["next_fire_at"] = fire_at.isoformat()
+    else:
+        new_state["next_fire_at"] = next_fire.isoformat()
+
+    if not claim_reminder(user_id, data_type, expected, new_state):
+        logger.info("Reminder %s/%s already claimed by another run", user_id, data_type)
+        return False
+
+    try:
+        _send_reminder(reminder, user_id)
+    except Exception:
+        logger.exception("Reminder send failed for %s/%s", user_id, data_type)
+        _record_failure(reminder, user_id, data_type, fire_at)
+        return False
+
+    update_reminder_last_sent(user_id, data_type)
+    if reminder.get("attempts"):
+        update_user_data(user_id, data_type, attempts=0)
+    return True
+
+
+def _send_reminder(reminder, user_id):
+    """Generate the reminder message and deliver it on the user's channel."""
+    channel = "telegram" if user_id.startswith("tg:") else "sms"
+    message = _generate_message(reminder, user_id, channel)
+
+    if channel == "telegram":
+        chat_id = user_id[3:]  # strip "tg:" prefix
+        send_telegram_message(chat_id, message)
+    else:
+        send_sms(user_id, message)
+
+    save_message(user_id, "assistant", message)
+    logger.info("Reminder sent to %s via %s: %s", user_id, channel, message[:50])
+
+
+def _generate_message(reminder, user_id, channel):
+    """Ask Claude for the reminder text, falling back to the plain description.
+
+    Briefing reminders get the full-context prompt; everything else gets the
+    short prompt so "lift weights" doesn't arrive as a life review.
+    """
+    if reminder_is_briefing(reminder):
+        system_prompt = _build_context_prompt(reminder, user_id, channel)
+    else:
+        system_prompt = build_reminder_prompt(reminder, channel=channel)
+
+    messages = [{"role": "user", "content": [{"text": "Send the reminder now."}]}]
+    message = converse(system_prompt, messages)
+
+    # Never send Claude's apology as a reminder — send the reminder itself.
+    if not message or not message.strip() or message == FALLBACK_MESSAGE:
+        return f"Reminder: {reminder.get('description', '')}".strip()
+    return message
+
+
+def _record_failure(reminder, user_id, data_type, fire_at):
+    """Restore the pre-claim fire time so the next run retries, and count the failure."""
+    try:
+        attempts = int(reminder.get("attempts", 0)) + 1
+    except (TypeError, ValueError):
+        attempts = 1
+
+    if attempts >= MAX_SEND_ATTEMPTS:
+        update_user_data(
+            user_id, data_type, attempts=attempts, active="false", status="failed"
+        )
+        logger.error(
+            "Reminder %s/%s failed %d times; deactivated", user_id, data_type, attempts
+        )
+        return
+
+    update_user_data(
+        user_id,
+        data_type,
+        attempts=attempts,
+        active="true",
+        next_fire_at=fire_at.isoformat(),
+    )
 
 
 def _build_context_prompt(reminder, user_id, channel):
@@ -171,30 +257,3 @@ def _load_user_knowledge(user_id):
             note_lines.append(f"- [{topic}] {text}")
 
     return "\n".join(list_lines), "\n".join(note_lines)
-
-
-def _is_due(reminder, now):
-    """Check if a reminder should fire based on its schedule and last_sent time."""
-    # One-off reminders: fire once, when the target time has passed.
-    remind_at = reminder.get("remind_at")
-    if remind_at:
-        if reminder.get("last_sent"):
-            return False
-        try:
-            target = datetime.fromisoformat(remind_at)
-        except ValueError:
-            return False
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=timezone.utc)
-        return now >= target.astimezone(timezone.utc)
-
-    last_sent = reminder.get("last_sent")
-    if not last_sent:
-        return True
-
-    last_sent_dt = datetime.fromisoformat(last_sent)
-    hours_since = (now - last_sent_dt).total_seconds() / 3600
-
-    # Use the reminder's interval if set, otherwise default minimum
-    interval = float(reminder.get("interval_hours", MIN_HOURS_BETWEEN_SENDS))
-    return hours_since >= interval

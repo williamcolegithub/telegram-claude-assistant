@@ -78,7 +78,7 @@ Notes (freeform knowledge):
 
 Profile & reminders:
 - update_profile: Save the user's name, preferences, or goals when they share them.
-- create_reminder: Recurring (interval_hours) OR one-off at a specific time (remind_at). delete_reminder: Remove one.
+- create_reminder: Exactly one schedule — remind_at (one-off at a date and time), daily_at (every day at a local time, optionally days_of_week), or interval_hours (every N hours). Confirm by repeating the next_fire_local time it returns. list_reminders: See active reminders with their ids and next fire times. delete_reminder: Remove one, by reminder_id where possible.
 
 Overview:
 - get_overview: Returns EVERYTHING saved — profile, all lists, all tasks, all notes, active reminders.
