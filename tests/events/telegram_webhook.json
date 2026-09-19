@@ -1,0 +1,13 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /telegram/webhook",
+  "rawPath": "/dev/telegram/webhook",
+  "body": "{\"update_id\":123456789,\"message\":{\"message_id\":42,\"from\":{\"id\":987654321,\"is_bot\":false,\"first_name\":\"Sam\",\"language_code\":\"en\"},\"chat\":{\"id\":987654321,\"first_name\":\"Sam\",\"type\":\"private\"},\"date\":1708790400,\"text\":\"Hello, can you help me plan a workout?\"}}",
+  "isBase64Encoded": false,
+  "requestContext": {
+    "http": {
+      "method": "POST",
+      "path": "/dev/telegram/webhook"
+    }
+  }
+}

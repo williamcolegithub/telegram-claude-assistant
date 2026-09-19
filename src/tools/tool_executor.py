@@ -1,0 +1,431 @@
+"""Execute tool calls from Bedrock Converse API responses."""
+
+import uuid
+import logging
+from decimal import Decimal
+
+from services.dynamo_client import (
+    put_user_data,
+    get_user_data,
+    delete_user_data,
+    update_user_data,
+    get_all_user_data,
+    query_user_data_by_prefix,
+)
+from utils.clock import now_eastern, today_eastern_str
+
+logger = logging.getLogger(__name__)
+
+PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
+
+
+def execute_tool(tool_name, tool_input, user_id):
+    """Dispatch a tool call to the appropriate handler.
+
+    Args:
+        tool_name: Name of the tool to execute.
+        tool_input: Dict of tool input parameters.
+        user_id: User identifier (phone number or tg:<chat_id>).
+
+    Returns:
+        Dict with tool result (JSON-serializable).
+    """
+    try:
+        handlers = {
+            "save_list": _save_list,
+            "get_list": _get_list,
+            "list_lists": _list_lists,
+            "add_to_list": _add_to_list,
+            "remove_from_list": _remove_from_list,
+            "rename_list": _rename_list,
+            "delete_list": _delete_list,
+            "update_profile": _update_profile,
+            "save_note": _save_note,
+            "get_notes": _get_notes,
+            "delete_note": _delete_note,
+            "add_task": _add_task,
+            "list_tasks": _list_tasks,
+            "complete_task": _complete_task,
+            "get_today": _get_today,
+            "get_overview": _get_overview,
+            "create_reminder": _create_reminder,
+            "delete_reminder": _delete_reminder,
+        }
+
+        handler = handlers.get(tool_name)
+        if not handler:
+            return {"error": f"Unknown tool: {tool_name}"}
+
+        return _to_serializable(handler(tool_input, user_id))
+
+    except Exception as e:
+        logger.exception("Tool execution failed: %s", tool_name)
+        return {"error": str(e)}
+
+
+def _to_serializable(value):
+    """Convert DynamoDB Decimals to native ints/floats so tool results serialize for Bedrock."""
+    if isinstance(value, Decimal):
+        return int(value) if value % 1 == 0 else float(value)
+    if isinstance(value, dict):
+        return {k: _to_serializable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_serializable(v) for v in value]
+    return value
+
+
+def _save_list(tool_input, user_id):
+    name = tool_input["name"].lower().strip()
+    items = tool_input["items"]
+    data_type = f"list#{name}"
+    put_user_data(user_id, data_type, items=items)
+    return {"status": "saved", "name": name, "item_count": len(items)}
+
+
+def _get_list(tool_input, user_id):
+    name = tool_input["name"].lower().strip()
+    data_type = f"list#{name}"
+    item = get_user_data(user_id, data_type)
+    if not item:
+        return {"error": f"No list found with name '{name}'"}
+    return {"name": name, "items": item.get("items", [])}
+
+
+def _list_lists(tool_input, user_id):
+    items = query_user_data_by_prefix(user_id, "list#")
+    lists = [
+        {"name": item["data_type"][5:], "item_count": len(item.get("items", []))}
+        for item in items
+    ]
+    return {"lists": lists, "count": len(lists)}
+
+
+def _add_to_list(tool_input, user_id):
+    """Append items to a list without overwriting existing ones. Creates the list if missing."""
+    name = tool_input["name"].lower().strip()
+    new_items = tool_input["items"]
+    data_type = f"list#{name}"
+
+    existing = get_user_data(user_id, data_type)
+    items = list(existing.get("items", [])) if existing else []
+
+    seen = {i.lower().strip() for i in items}
+    for entry in new_items:
+        if entry.lower().strip() not in seen:
+            items.append(entry)
+            seen.add(entry.lower().strip())
+
+    put_user_data(user_id, data_type, items=items)
+    return {"status": "updated", "name": name, "items": items, "item_count": len(items)}
+
+
+def _remove_from_list(tool_input, user_id):
+    """Remove specific items from a list (case-insensitive match)."""
+    name = tool_input["name"].lower().strip()
+    to_remove = {i.lower().strip() for i in tool_input["items"]}
+    data_type = f"list#{name}"
+
+    existing = get_user_data(user_id, data_type)
+    if not existing:
+        return {"error": f"No list found with name '{name}'"}
+
+    items = [i for i in existing.get("items", []) if i.lower().strip() not in to_remove]
+    put_user_data(user_id, data_type, items=items)
+    return {"status": "updated", "name": name, "items": items, "item_count": len(items)}
+
+
+def _rename_list(tool_input, user_id):
+    old = tool_input["old_name"].lower().strip()
+    new = tool_input["new_name"].lower().strip()
+    existing = get_user_data(user_id, f"list#{old}")
+    if not existing:
+        return {"error": f"No list found with name '{old}'"}
+    put_user_data(user_id, f"list#{new}", items=existing.get("items", []))
+    delete_user_data(user_id, f"list#{old}")
+    return {"status": "renamed", "old_name": old, "new_name": new}
+
+
+def _delete_list(tool_input, user_id):
+    name = tool_input["name"].lower().strip()
+    data_type = f"list#{name}"
+    delete_user_data(user_id, data_type)
+    return {"status": "deleted", "name": name}
+
+
+def _update_profile(tool_input, user_id):
+    fields = {k: v for k, v in tool_input.items() if v is not None}
+    if not fields:
+        return {"error": "No fields provided to update"}
+    update_user_data(user_id, "profile", **fields)
+    return {"status": "updated", "fields": list(fields.keys())}
+
+
+# ---------------------------------------------------------------------------
+# Notes — freeform knowledge keyed by topic/goal
+# ---------------------------------------------------------------------------
+
+
+def _save_note(tool_input, user_id):
+    """Save a freeform knowledge note tagged with a topic (e.g. a goal name)."""
+    text = tool_input["text"]
+    topic = (tool_input.get("topic") or "general").lower().strip() or "general"
+    note_id = uuid.uuid4().hex[:8]
+    created = now_eastern().isoformat()
+
+    put_user_data(
+        user_id,
+        f"note#{note_id}",
+        topic=topic,
+        text=text,
+        created=created,
+    )
+    return {"status": "saved", "note_id": note_id, "topic": topic}
+
+
+def _get_notes(tool_input, user_id):
+    """Retrieve notes, optionally filtered by topic and/or a keyword query."""
+    topic = tool_input.get("topic")
+    query = tool_input.get("query")
+    topic_norm = topic.lower().strip() if topic else None
+    query_norm = query.lower().strip() if query else None
+
+    notes = []
+    for item in query_user_data_by_prefix(user_id, "note#"):
+        item_topic = item.get("topic", "")
+        item_text = item.get("text", "")
+        if topic_norm and item_topic.lower() != topic_norm:
+            continue
+        if query_norm and query_norm not in item_text.lower() and query_norm not in item_topic.lower():
+            continue
+        notes.append({
+            "note_id": item["data_type"][5:],
+            "topic": item_topic,
+            "text": item_text,
+            "created": item.get("created", ""),
+        })
+
+    notes.sort(key=lambda n: n["created"])
+    return {"notes": notes, "count": len(notes)}
+
+
+def _delete_note(tool_input, user_id):
+    note_id = tool_input["note_id"].strip()
+    delete_user_data(user_id, f"note#{note_id}")
+    return {"status": "deleted", "note_id": note_id}
+
+
+# ---------------------------------------------------------------------------
+# Tasks — time- and status-aware to-dos (due dates, priority, done tracking)
+# ---------------------------------------------------------------------------
+
+
+def _task_view(item):
+    return {
+        "task_id": item["data_type"][5:],
+        "description": item.get("description", ""),
+        "due": item.get("due", ""),
+        "priority": item.get("priority", "normal"),
+        "topic": item.get("topic", ""),
+        "status": item.get("status", "open"),
+    }
+
+
+def _task_sort_key(task):
+    # Tasks with a due date come first (earliest first); ties broken by priority.
+    return (task["due"] == "", task["due"], PRIORITY_RANK.get(task["priority"], 1))
+
+
+def _add_task(tool_input, user_id):
+    """Create a task with optional due date (YYYY-MM-DD), priority, and topic."""
+    description = tool_input["description"]
+    due = (tool_input.get("due") or "").strip()
+    priority = (tool_input.get("priority") or "normal").lower().strip()
+    if priority not in PRIORITY_RANK:
+        priority = "normal"
+    topic = (tool_input.get("topic") or "").lower().strip()
+    task_id = uuid.uuid4().hex[:8]
+
+    put_user_data(
+        user_id,
+        f"task#{task_id}",
+        description=description,
+        due=due,
+        priority=priority,
+        topic=topic,
+        status="open",
+        created=now_eastern().isoformat(),
+    )
+    return {
+        "status": "created",
+        "task_id": task_id,
+        "description": description,
+        "due": due,
+        "priority": priority,
+        "topic": topic,
+    }
+
+
+def _list_tasks(tool_input, user_id):
+    """List tasks. By default only open ones; pass include_done to see completed too."""
+    include_done = bool(tool_input.get("include_done"))
+    topic = tool_input.get("topic")
+    topic_norm = topic.lower().strip() if topic else None
+
+    tasks = []
+    for item in query_user_data_by_prefix(user_id, "task#"):
+        if not include_done and item.get("status") == "done":
+            continue
+        if topic_norm and item.get("topic", "").lower() != topic_norm:
+            continue
+        tasks.append(_task_view(item))
+
+    tasks.sort(key=_task_sort_key)
+    return {"tasks": tasks, "count": len(tasks)}
+
+
+def _complete_task(tool_input, user_id):
+    """Mark the open task whose description matches as done (keeps history, not deleted)."""
+    desc = tool_input["description"].lower().strip()
+    for item in query_user_data_by_prefix(user_id, "task#"):
+        if item.get("status") == "done":
+            continue
+        if item.get("description", "").lower().strip() == desc:
+            data_type = item["data_type"]
+            update_user_data(
+                user_id, data_type, status="done", completed_at=now_eastern().isoformat()
+            )
+            return {
+                "status": "completed",
+                "task_id": data_type[5:],
+                "description": item.get("description", ""),
+            }
+    return {"error": f"No open task matching '{tool_input['description']}'"}
+
+
+def _get_today(tool_input, user_id):
+    """Return what's on the plate today: overdue, due today, and high-priority open tasks."""
+    today = today_eastern_str()
+    overdue, due_today, high_priority = [], [], []
+
+    for item in query_user_data_by_prefix(user_id, "task#"):
+        if item.get("status") == "done":
+            continue
+        view = _task_view(item)
+        due = view["due"]
+        if due and due < today:
+            overdue.append(view)
+        elif due and due == today:
+            due_today.append(view)
+        elif not due and view["priority"] == "high":
+            high_priority.append(view)
+
+    overdue.sort(key=_task_sort_key)
+    due_today.sort(key=_task_sort_key)
+    return {
+        "date": today,
+        "overdue": overdue,
+        "due_today": due_today,
+        "high_priority": high_priority,
+    }
+
+
+def _get_overview(tool_input, user_id):
+    """Return the full knowledge base for a user: profile, lists, notes, active reminders.
+
+    This is the grounding call for broad questions like "what's on my agenda" —
+    answers should come from here, never from conversation memory.
+    """
+    profile, lists, notes, tasks, reminders = {}, [], [], [], []
+
+    for item in get_all_user_data(user_id):
+        dt = item.get("data_type", "")
+        if dt == "profile":
+            profile = {k: item[k] for k in ("name", "preferences", "goals") if k in item}
+        elif dt.startswith("list#"):
+            lists.append({"name": dt[5:], "items": item.get("items", [])})
+        elif dt.startswith("note#"):
+            notes.append({
+                "note_id": dt[5:],
+                "topic": item.get("topic", ""),
+                "text": item.get("text", ""),
+                "created": item.get("created", ""),
+            })
+        elif dt.startswith("task#") and item.get("status") != "done":
+            tasks.append(_task_view(item))
+        elif dt.startswith("reminder") and item.get("active") == "true":
+            reminders.append({
+                "description": item.get("description", ""),
+                "interval_hours": item.get("interval_hours"),
+                "remind_at": item.get("remind_at", ""),
+            })
+
+    notes.sort(key=lambda n: n["created"])
+    tasks.sort(key=_task_sort_key)
+    return {
+        "profile": profile,
+        "lists": lists,
+        "notes": notes,
+        "tasks": tasks,
+        "reminders": reminders,
+    }
+
+
+def _create_reminder(tool_input, user_id):
+    """Create a reminder. Either recurring (interval_hours) or one-off (remind_at ISO datetime)."""
+    reminder_id = uuid.uuid4().hex[:8]
+    data_type = f"reminder#{reminder_id}"
+    description = tool_input["description"]
+    remind_at = (tool_input.get("remind_at") or "").strip()
+    interval_hours = tool_input.get("interval_hours")
+
+    if not remind_at and interval_hours is None:
+        return {"error": "Provide either interval_hours (recurring) or remind_at (one-off)."}
+
+    # Look up user name for reminder personalization
+    profile = get_user_data(user_id, "profile")
+    user_name = profile.get("name", "") if profile else ""
+
+    attrs = {
+        "active": "true",
+        "description": description,
+        "user_name": user_name,
+    }
+    if remind_at:
+        attrs["remind_at"] = remind_at
+        attrs["one_off"] = "true"
+    else:
+        attrs["interval_hours"] = int(interval_hours)
+
+    put_user_data(user_id, data_type, **attrs)
+    return {
+        "status": "created",
+        "reminder_id": reminder_id,
+        "description": description,
+        "remind_at": remind_at,
+        "interval_hours": attrs.get("interval_hours"),
+    }
+
+
+def _delete_reminder(tool_input, user_id):
+    description = tool_input["description"].lower().strip()
+
+    # Scan user's reminders to find matching one
+    from boto3.dynamodb.conditions import Key
+    from services.dynamo_client import _user_data_table
+
+    table = _user_data_table()
+    response = table.query(
+        KeyConditionExpression=Key("phone_number").eq(user_id),
+    )
+
+    for item in response.get("Items", []):
+        dt = item.get("data_type", "")
+        if not dt.startswith("reminder"):
+            continue
+        if item.get("active") != "true":
+            continue
+        if item.get("description", "").lower().strip() == description:
+            update_user_data(user_id, dt, active="false")
+            return {"status": "deleted", "data_type": dt}
+
+    return {"error": f"No active reminder found matching '{description}'"}

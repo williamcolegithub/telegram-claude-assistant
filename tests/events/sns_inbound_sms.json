@@ -1,0 +1,17 @@
+{
+  "Records": [
+    {
+      "EventSource": "aws:sns",
+      "EventVersion": "1.0",
+      "Sns": {
+        "Type": "Notification",
+        "MessageId": "test-message-id-001",
+        "TopicArn": "arn:aws:sns:us-east-1:123456789012:sms-assistant-inbound-dev",
+        "Subject": null,
+        "Message": "{\"originationNumber\":\"+15551234567\",\"messageBody\":\"Hello, can you help me plan a workout?\",\"inboundMessageId\":\"inbound-msg-001\",\"previousPublishedMessageId\":null,\"messageKeyword\":\"KEYWORD\",\"destinationNumber\":\"+15559876543\"}",
+        "Timestamp": "2026-02-24T12:00:00.000Z",
+        "MessageAttributes": {}
+      }
+    }
+  ]
+}

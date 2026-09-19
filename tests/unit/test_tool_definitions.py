@@ -1,0 +1,63 @@
+from tools.tool_definitions import get_tool_config
+
+
+def test_get_tool_config_returns_valid_structure():
+    config = get_tool_config()
+    assert "tools" in config
+    assert isinstance(config["tools"], list)
+    assert len(config["tools"]) == 18
+
+
+def test_each_tool_has_required_fields():
+    config = get_tool_config()
+    expected_names = {
+        "save_list",
+        "get_list",
+        "list_lists",
+        "add_to_list",
+        "remove_from_list",
+        "rename_list",
+        "delete_list",
+        "update_profile",
+        "save_note",
+        "get_notes",
+        "delete_note",
+        "add_task",
+        "list_tasks",
+        "complete_task",
+        "get_today",
+        "get_overview",
+        "create_reminder",
+        "delete_reminder",
+    }
+    actual_names = set()
+
+    for tool in config["tools"]:
+        spec = tool["toolSpec"]
+        assert "name" in spec
+        assert "description" in spec
+        assert "inputSchema" in spec
+        assert "json" in spec["inputSchema"]
+        schema = spec["inputSchema"]["json"]
+        assert schema["type"] == "object"
+        assert "properties" in schema
+        actual_names.add(spec["name"])
+
+    assert actual_names == expected_names
+
+
+def test_save_list_schema():
+    config = get_tool_config()
+    save_list = next(t for t in config["tools"] if t["toolSpec"]["name"] == "save_list")
+    schema = save_list["toolSpec"]["inputSchema"]["json"]
+    assert "name" in schema["properties"]
+    assert "items" in schema["properties"]
+    assert schema["required"] == ["name", "items"]
+
+
+def test_update_profile_has_no_required_fields():
+    """update_profile should accept any subset of profile fields."""
+    config = get_tool_config()
+    profile = next(t for t in config["tools"] if t["toolSpec"]["name"] == "update_profile")
+    schema = profile["toolSpec"]["inputSchema"]["json"]
+    assert "required" not in schema

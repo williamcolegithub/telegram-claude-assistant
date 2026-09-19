@@ -1,0 +1,216 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: SMS Virtual Assistant powered by Claude via Bedrock
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+  PhoneNumberId:
+    Type: String
+    Default: ""
+    Description: End User Messaging SMS phone number ID (fill after provisioning)
+  BedrockModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-4-6
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        CONVERSATIONS_TABLE: !Ref ConversationsTable
+        USER_DATA_TABLE: !Ref UserDataTable
+        PHONE_NUMBER_ID: !Ref PhoneNumberId
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+
+Resources:
+  # --- SNS Topic for inbound SMS ---
+  InboundSMSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub sms-assistant-inbound-${Environment}
+
+  InboundSMSTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref InboundSMSTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSMSVoicePublish
+            Effect: Allow
+            Principal:
+              Service: sms-voice.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref InboundSMSTopic
+
+  # --- DynamoDB Tables ---
+  ConversationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub sms-assistant-conversations-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: phone_number
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: phone_number
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  UserDataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub sms-assistant-user-data-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: phone_number
+          AttributeType: S
+        - AttributeName: data_type
+          AttributeType: S
+        - AttributeName: active
+          AttributeType: S
+      KeySchema:
+        - AttributeName: phone_number
+          KeyType: HASH
+        - AttributeName: data_type
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ActiveRemindersIndex
+          KeySchema:
+            - AttributeName: data_type
+              KeyType: HASH
+            - AttributeName: active
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # --- Lambda Functions ---
+  InboundSMSFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-inbound-${Environment}
+      Handler: handlers.inbound_sms.lambda_handler
+      CodeUri: src/
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConversationsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserDataTable
+        - Statement:
+            - Sid: BedrockInvoke
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+            - Sid: SMSSend
+              Effect: Allow
+              Action:
+                - sms-voice:SendTextMessage
+              Resource: "*"
+      Events:
+        SNSEvent:
+          Type: SNS
+          Properties:
+            Topic: !Ref InboundSMSTopic
+
+  OutboundSMSFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-outbound-${Environment}
+      Handler: handlers.scheduled_outbound.lambda_handler
+      CodeUri: src/
+      Timeout: 120
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConversationsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserDataTable
+        - Statement:
+            - Sid: BedrockInvoke
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+            - Sid: SMSSend
+              Effect: Allow
+              Action:
+                - sms-voice:SendTextMessage
+              Resource: "*"
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+      Events:
+        HourlySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 * * * ? *)
+            Description: "Run hourly so one-off reminders fire near their target time; recurring reminders self-throttle via interval_hours"
+            Enabled: true
+
+  # --- Telegram API Gateway ---
+  TelegramApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+
+  TelegramInboundFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-telegram-inbound-${Environment}
+      Handler: handlers.inbound_telegram.lambda_handler
+      CodeUri: src/
+      Timeout: 60
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConversationsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserDataTable
+        - Statement:
+            - Sid: BedrockInvoke
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+      Events:
+        TelegramWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TelegramApi
+            Path: /telegram/webhook
+            Method: POST
+
+Outputs:
+  InboundSMSTopicArn:
+    Description: SNS Topic ARN for two-way SMS configuration
+    Value: !Ref InboundSMSTopic
+  InboundSMSFunctionArn:
+    Description: Inbound SMS Lambda function ARN
+    Value: !GetAtt InboundSMSFunction.Arn
+  OutboundSMSFunctionArn:
+    Description: Outbound SMS Lambda function ARN
+    Value: !GetAtt OutboundSMSFunction.Arn
+  TelegramWebhookUrl:
+    Description: Telegram Bot webhook URL
+    Value: !Sub "https://${TelegramApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/telegram/webhook"
+  TelegramInboundFunctionArn:
+    Description: Telegram inbound Lambda function ARN
+    Value: !GetAtt TelegramInboundFunction.Arn
