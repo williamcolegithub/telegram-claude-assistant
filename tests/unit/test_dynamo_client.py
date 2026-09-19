@@ -346,6 +346,29 @@ def test_claim_reminder_fails_when_another_run_already_moved_it(dynamodb_tables)
     assert claimed is False
 
 
+def test_claim_reminder_one_off_cannot_be_claimed_twice(dynamodb_tables):
+    # A one-off claim deactivates the row but leaves next_fire_at unchanged,
+    # so an overlapping run that read the row earlier must lose on "active".
+    fire_at = "2026-09-19T16:00:00+00:00"
+    put_user_data("+15551234567", "reminder#abc", active="true", next_fire_at=fire_at)
+    one_off_claim = {"active": "false", "next_fire_at": fire_at, "schedule_kind": "once"}
+
+    assert claim_reminder("+15551234567", "reminder#abc", fire_at, one_off_claim) is True
+    assert claim_reminder("+15551234567", "reminder#abc", fire_at, one_off_claim) is False
+
+
+def test_claim_reminder_fails_when_user_deleted_it_after_the_read(dynamodb_tables):
+    fire_at = "2026-09-19T16:00:00+00:00"
+    put_user_data("+15551234567", "reminder#abc", active="false", next_fire_at=fire_at)
+
+    claimed = claim_reminder(
+        "+15551234567", "reminder#abc", fire_at, {"next_fire_at": "2026-09-19T22:00:00+00:00"}
+    )
+
+    assert claimed is False
+    assert get_user_data("+15551234567", "reminder#abc")["next_fire_at"] == fire_at
+
+
 def test_claim_reminder_migrates_a_legacy_row_without_next_fire_at(dynamodb_tables):
     put_user_data("+15551234567", "reminder", active="true", interval_hours=6)
 

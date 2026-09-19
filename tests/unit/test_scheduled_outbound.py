@@ -266,6 +266,22 @@ def test_successful_send_clears_a_previous_attempt_count():
     assert h.update.call_args[1]["attempts"] == 0
 
 
+def test_history_write_failing_after_delivery_does_not_trigger_a_resend():
+    due = _reminder(
+        schedule_kind="interval", interval_hours=6, briefing="false",
+        next_fire_at=NOW.isoformat(),
+    )
+    with harness([due]) as h:
+        h.save.side_effect = RuntimeError("dynamo hiccup")
+        result = lambda_handler({}, None)
+
+    # Delivered once, counted as sent, and no failure state written for a retry.
+    assert result["remindersSent"] == 1
+    h.sms.assert_called_once()
+    h.last_sent.assert_called_once()
+    h.update.assert_not_called()
+
+
 # --- message generation ---
 
 @pytest.mark.parametrize("bad", [FALLBACK_MESSAGE, "", "   "])

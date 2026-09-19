@@ -158,12 +158,16 @@ def update_reminder_last_sent(user_id, data_type):
 def claim_reminder(user_id, data_type, expected_next_fire_at, attrs):
     """Atomically take ownership of a due reminder by writing its next state.
 
-    The write only lands if next_fire_at still holds the value we read (or is
-    still absent, for a legacy row). The sender runs every minute, so a slow
-    run can overlap the next one; losing the condition means another run
-    already claimed this reminder.
+    The write only lands if the reminder is still active and next_fire_at still
+    holds the value we read (or is still absent, for a legacy row). The sender
+    runs every minute, so a slow run can overlap the next one; losing the
+    condition means another run already claimed this reminder, or the user
+    deleted it after we read it.
 
-    Returns True when the claim succeeded, False when another run won it.
+    The active check matters for one-off reminders: their claim leaves
+    next_fire_at unchanged, so the fire time alone cannot tell two runs apart.
+
+    Returns True when the claim succeeded, False otherwise.
     """
     expr_parts = []
     attr_names = {}
@@ -179,6 +183,10 @@ def claim_reminder(user_id, data_type, expected_next_fire_at, attrs):
         attr_values[":expected"] = expected_next_fire_at
     else:
         condition = "attribute_not_exists(next_fire_at)"
+
+    condition += " AND #active = :active"
+    attr_names["#active"] = "active"
+    attr_values[":active"] = "true"
 
     try:
         _user_data_table().update_item(

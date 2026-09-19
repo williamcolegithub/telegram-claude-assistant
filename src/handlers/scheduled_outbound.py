@@ -108,8 +108,14 @@ def _send_reminder(reminder, user_id):
     else:
         send_sms(user_id, message)
 
-    save_message(user_id, "assistant", message)
     logger.info("Reminder sent to %s via %s: %s", user_id, channel, message[:50])
+
+    # The message is already delivered — a history write failing here must not
+    # raise, or the failure path would retry and send the reminder twice.
+    try:
+        save_message(user_id, "assistant", message)
+    except Exception:
+        logger.exception("Could not save sent reminder to history for %s", user_id)
 
 
 def _generate_message(reminder, user_id, channel):
