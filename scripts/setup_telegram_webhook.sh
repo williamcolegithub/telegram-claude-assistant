@@ -4,8 +4,11 @@
 # Usage: ./setup_telegram_webhook.sh
 #
 # Prerequisites:
+# - Webhook secret created: ./setup_webhook_secret.sh
 # - SAM stack deployed (provides webhook URL)
 # - Bot token stored in SSM: /sms-assistant/telegram-bot-token
+#
+# Neither the bot token nor the webhook secret is printed.
 
 set -euo pipefail
 
@@ -30,12 +33,22 @@ BOT_TOKEN=$(aws ssm get-parameter \
   --profile "$PROFILE" \
   --region "$REGION")
 
+# Get the webhook secret token from SSM — Telegram sends it back on every
+# update in the X-Telegram-Bot-Api-Secret-Token header.
+WEBHOOK_SECRET=$(aws ssm get-parameter \
+  --name /sms-assistant/telegram-webhook-secret \
+  --query "Parameter.Value" \
+  --output text \
+  --profile "$PROFILE" \
+  --region "$REGION")
+
 echo "Webhook URL: $WEBHOOK_URL"
 echo ""
 echo "Registering webhook with Telegram..."
 
 RESPONSE=$(curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
-  -d "url=${WEBHOOK_URL}")
+  -d "url=${WEBHOOK_URL}" \
+  -d "secret_token=${WEBHOOK_SECRET}")
 
 echo "Telegram response: $RESPONSE"
 
