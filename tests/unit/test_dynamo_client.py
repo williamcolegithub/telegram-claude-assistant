@@ -23,6 +23,7 @@ from services.dynamo_client import (
     delete_user_data,
     update_user_data,
     TTL_DAYS,
+    DEFAULT_HISTORY_LIMIT,
 )
 
 
@@ -285,3 +286,19 @@ def test_get_conversation_history_respects_limit(dynamodb_tables):
 
     history = get_conversation_history("+15551234567", limit=5)
     assert len(history) == 5
+
+
+def test_default_history_limit_is_50():
+    """The default history limit constant should be 50."""
+    assert DEFAULT_HISTORY_LIMIT == 50
+
+
+def test_get_conversation_history_uses_default_limit(dynamodb_tables):
+    """Calling without a limit should return at most DEFAULT_HISTORY_LIMIT messages."""
+    for i in range(DEFAULT_HISTORY_LIMIT + 10):
+        save_message("+15551234567", "user" if i % 2 == 0 else "assistant", f"msg {i}")
+
+    history = get_conversation_history("+15551234567")
+    assert len(history) == DEFAULT_HISTORY_LIMIT
+    # Oldest first, and only the most recent messages are kept.
+    assert history[-1]["content"][0]["text"] == f"msg {DEFAULT_HISTORY_LIMIT + 9}"

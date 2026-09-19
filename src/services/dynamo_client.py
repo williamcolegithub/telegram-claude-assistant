@@ -15,6 +15,10 @@ USER_DATA_TABLE = os.environ.get("USER_DATA_TABLE", "")
 
 TTL_DAYS = 90
 
+# Default number of recent messages loaded per conversation. Callers trim the
+# history to roughly 8,000 tokens anyway, so reading more is wasted work.
+DEFAULT_HISTORY_LIMIT = 50
+
 
 def _conversations_table():
     return _dynamodb.Table(CONVERSATIONS_TABLE)
@@ -46,8 +50,13 @@ def save_message(user_id, role, text):
     )
 
 
-def get_conversation_history(user_id, limit=1000):
+def get_conversation_history(user_id, limit=DEFAULT_HISTORY_LIMIT):
     """Retrieve recent conversation messages for a user.
+
+    Args:
+        user_id: User identifier (phone number or tg:<chat_id>).
+        limit: Maximum number of most recent messages to return.
+            Defaults to DEFAULT_HISTORY_LIMIT.
 
     Returns list of Bedrock Converse API formatted messages, oldest first.
     Uses pagination to handle limits beyond a single DynamoDB page.
