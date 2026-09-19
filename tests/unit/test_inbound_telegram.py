@@ -157,6 +157,23 @@ def test_rejects_wrong_secret_header(mock_save, mock_converse, mock_telegram):
 @patch("handlers.inbound_telegram.send_telegram_message")
 @patch("handlers.inbound_telegram.converse")
 @patch("handlers.inbound_telegram.save_message")
+def test_rejects_non_ascii_secret_header_without_crashing(
+    mock_save, mock_converse, mock_telegram
+):
+    event = _make_telegram_event(secret="sécret-✓")
+
+    with _with_secret():
+        result = lambda_handler(event, None)
+
+    assert result["statusCode"] == 403
+    mock_save.assert_not_called()
+    mock_converse.assert_not_called()
+    mock_telegram.assert_not_called()
+
+
+@patch("handlers.inbound_telegram.send_telegram_message")
+@patch("handlers.inbound_telegram.converse")
+@patch("handlers.inbound_telegram.save_message")
 def test_rejects_when_secret_not_configured(mock_save, mock_converse, mock_telegram):
     """Fail closed: no configured secret means nobody gets through."""
     event = _make_telegram_event()

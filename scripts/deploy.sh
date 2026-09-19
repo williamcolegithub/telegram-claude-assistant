@@ -6,6 +6,11 @@
 # The deploy settings live here rather than in samconfig.toml because
 # samconfig.toml is not tracked by git.
 #
+# Steps: unit tests, create the webhook secret if missing, build, deploy,
+# then re-register the Telegram webhook so Telegram sends the current secret.
+# The inbound function rejects updates that lack the secret, so the webhook
+# step keeps the bot from going deaf after a deploy.
+#
 # Prerequisites:
 # - SAM CLI installed
 # - AWS CLI configured with the sms-assistant profile
@@ -13,7 +18,9 @@
 #
 # Environment overrides:
 # - AWS_PROFILE, AWS_REGION, STACK_NAME, ENVIRONMENT, BEDROCK_MODEL_ID
+# - ALLOWED_TELEGRAM_CHAT_IDS: comma-separated chats allowed to use the bot
 # - SKIP_TESTS=1 to deploy without running the unit tests first
+# - SKIP_WEBHOOK=1 to deploy without re-registering the Telegram webhook
 
 set -euo pipefail
 
@@ -22,6 +29,8 @@ REGION="${AWS_REGION:-us-east-1}"
 STACK_NAME="${STACK_NAME:-sms-assistant}"
 ENVIRONMENT="${ENVIRONMENT:-dev}"
 BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.anthropic.claude-sonnet-4-6}"
+# Only the owner's chat may use the bot. An empty value allows every chat.
+ALLOWED_TELEGRAM_CHAT_IDS="${ALLOWED_TELEGRAM_CHAT_IDS-YOUR_CHAT_ID}"
 
 # Always run from the repo root, whatever directory this was called from
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,8 +46,16 @@ fi
 PARAMETER_OVERRIDES=(
   "Environment=${ENVIRONMENT}"
   "BedrockModelId=${BEDROCK_MODEL_ID}"
+  "AllowedTelegramChatIds=${ALLOWED_TELEGRAM_CHAT_IDS}"
   # --- Add extra parameter overrides below this line ---
 )
+
+# The template resolves the webhook secret at deploy time, so it must exist
+# first. Safe to re-run: an existing secret is left alone.
+# The setup scripts read the profile, region, and stack name from the environment.
+export AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" STACK_NAME
+echo ""
+"$REPO_ROOT/scripts/setup_webhook_secret.sh"
 
 echo ""
 echo "Building..."
@@ -56,14 +73,13 @@ sam deploy \
   --no-fail-on-empty-changeset \
   --parameter-overrides "${PARAMETER_OVERRIDES[@]}"
 
-# Show the webhook URL so it can be re-registered if it changed
-WEBHOOK_URL=$(aws cloudformation describe-stacks \
-  --stack-name "$STACK_NAME" \
-  --query "Stacks[0].Outputs[?OutputKey=='TelegramWebhookUrl'].OutputValue" \
-  --output text \
-  --profile "$PROFILE" \
-  --region "$REGION")
-
 echo ""
 echo "Deploy complete."
-echo "Telegram webhook URL: $WEBHOOK_URL"
+
+if [ "${SKIP_WEBHOOK:-0}" = "1" ]; then
+  echo "Skipping Telegram webhook registration (SKIP_WEBHOOK=1)."
+  echo "The bot rejects updates until ./scripts/setup_telegram_webhook.sh has run."
+else
+  echo ""
+  "$REPO_ROOT/scripts/setup_telegram_webhook.sh"
+fi

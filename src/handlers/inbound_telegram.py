@@ -88,7 +88,8 @@ def _is_authentic(event):
         logger.warning("Telegram webhook rejected: secret token header missing")
         return False
 
-    if not hmac.compare_digest(provided, expected):
+    # Compare as bytes: compare_digest raises on non-ASCII str input
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         logger.warning("Telegram webhook rejected: secret token mismatch")
         return False
 

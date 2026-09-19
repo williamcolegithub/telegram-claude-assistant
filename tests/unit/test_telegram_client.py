@@ -1,6 +1,7 @@
 from unittest.mock import patch, MagicMock
 
 import pytest
+import requests
 
 from services.telegram_client import send_telegram_message
 
@@ -50,11 +51,27 @@ def test_send_telegram_message_converts_markdown(mock_post):
 @patch("services.telegram_client.requests.post")
 def test_send_telegram_message_raises_on_error(mock_post):
     response = _ok_response()
-    response.raise_for_status.side_effect = Exception("API error")
+    response.status_code = 500
     mock_post.return_value = response
 
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError):
         send_telegram_message("987654321", "Hello")
+
+
+@patch("services.telegram_client.TELEGRAM_BOT_TOKEN", "test-token-123")
+@patch("services.telegram_client.requests.post")
+def test_transport_error_never_leaks_bot_token(mock_post, caplog):
+    # requests includes the full URL (with the bot token) in its error text
+    mock_post.side_effect = requests.ConnectionError(
+        "Max retries exceeded with url: /bottest-token-123/sendMessage"
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        send_telegram_message("987654321", "Hello")
+
+    assert "test-token-123" not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
+    assert "test-token-123" not in caplog.text
 
 
 @patch("services.telegram_client.TELEGRAM_BOT_TOKEN", "")

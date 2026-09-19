@@ -63,7 +63,7 @@ def _post(chat_id, text, parse_mode=None):
         True if Telegram accepted it, False if Telegram answered 400.
 
     Raises:
-        Exception: On any other transport or API failure.
+        RuntimeError: On any other transport or API failure.
     """
     url = f"{BASE_URL}/sendMessage"
     payload = {
@@ -75,10 +75,16 @@ def _post(chat_id, text, parse_mode=None):
 
     try:
         response = requests.post(url, json=payload, timeout=10)
-        if getattr(response, "status_code", None) == 400:
-            return False
-        response.raise_for_status()
-        return True
-    except Exception:
-        logger.exception("Failed to send Telegram message to chat_id=%s", chat_id)
-        raise
+    except requests.RequestException as e:
+        # requests puts the full URL — bot token included — in its error text,
+        # so log and raise the error type only. Never the message or traceback.
+        error_name = type(e).__name__
+        logger.error("Telegram request failed for chat_id=%s: %s", chat_id, error_name)
+        raise RuntimeError(f"Telegram request failed: {error_name}") from None
+
+    if response.status_code == 400:
+        return False
+    if response.status_code >= 400:
+        logger.error("Telegram answered %s for chat_id=%s", response.status_code, chat_id)
+        raise RuntimeError(f"Telegram answered {response.status_code}")
+    return True
