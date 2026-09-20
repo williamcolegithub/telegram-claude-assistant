@@ -1,0 +1,8 @@
+# Dependencies for running the unit tests locally. Installed into .venv by
+# ./scripts/setup_dev.sh. Unpinned on purpose: the tests do not depend on any
+# particular version, and the Lambda runtime installs src/requirements.txt.
+boto3
+moto[dynamodb]
+pytest
+requests
+tzdata

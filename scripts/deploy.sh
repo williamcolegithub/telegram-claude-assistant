@@ -14,33 +14,83 @@
 # Prerequisites:
 # - SAM CLI installed
 # - AWS CLI configured with the sms-assistant profile
-# - Bot token stored in SSM: /sms-assistant/telegram-bot-token
+# - Bot token stored in SSM: ./setup_bot_token.sh
+# - Your own settings in .deploy.env (copy .deploy.env.example)
+#
+# Settings come from .deploy.env in the repo root if that file exists, then
+# from the environment, then from the defaults below. .deploy.env is not
+# tracked by git, so personal values never end up in the repository.
 #
 # Environment overrides:
 # - AWS_PROFILE, AWS_REGION, STACK_NAME, ENVIRONMENT, BEDROCK_MODEL_ID
-# - ALLOWED_TELEGRAM_CHAT_IDS: comma-separated chats allowed to use the bot
+# - ALLOWED_TELEGRAM_CHAT_IDS: comma-separated chats allowed to use the bot.
+#   Required — there is no default.
 # - SKIP_TESTS=1 to deploy without running the unit tests first
 # - SKIP_WEBHOOK=1 to deploy without re-registering the Telegram webhook
 
 set -euo pipefail
+
+# Always run from the repo root, whatever directory this was called from
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+# Optional, git-ignored local settings. Simple KEY=value lines.
+if [ -f "$REPO_ROOT/.deploy.env" ]; then
+  echo "Loading settings from .deploy.env"
+  set -a
+  # shellcheck disable=SC1091
+  source "$REPO_ROOT/.deploy.env"
+  set +a
+fi
 
 PROFILE="${AWS_PROFILE:-sms-assistant}"
 REGION="${AWS_REGION:-us-east-1}"
 STACK_NAME="${STACK_NAME:-sms-assistant}"
 ENVIRONMENT="${ENVIRONMENT:-dev}"
 BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.anthropic.claude-sonnet-4-6}"
-# Only the owner's chat may use the bot. An empty value allows every chat.
-ALLOWED_TELEGRAM_CHAT_IDS="${ALLOWED_TELEGRAM_CHAT_IDS-YOUR_CHAT_ID}"
 
-# Always run from the repo root, whatever directory this was called from
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+# No default: the allow list decides who may spend your Bedrock budget, so it
+# has to be a deliberate choice. Set but empty is allowed, with a warning.
+if [ -z "${ALLOWED_TELEGRAM_CHAT_IDS+x}" ]; then
+  echo "ALLOWED_TELEGRAM_CHAT_IDS is not set, so the deploy stopped here." >&2
+  echo "" >&2
+  echo "It is the comma-separated list of Telegram chat IDs allowed to talk to" >&2
+  echo "your bot. Everything else is ignored." >&2
+  echo "" >&2
+  echo "To find your chat ID: send your bot a message, then open" >&2
+  echo "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getUpdates and read" >&2
+  echo "message.chat.id. Or message @userinfobot on Telegram, which replies" >&2
+  echo "with your ID." >&2
+  echo "" >&2
+  echo "Put it in .deploy.env (copy .deploy.env.example) or set it in the" >&2
+  echo "environment, then run this script again." >&2
+  exit 1
+fi
+
+if [ -z "$ALLOWED_TELEGRAM_CHAT_IDS" ]; then
+  echo ""
+  echo "WARNING: ALLOWED_TELEGRAM_CHAT_IDS is empty."
+  echo "WARNING: EVERY Telegram user who finds your bot can use it, and every"
+  echo "WARNING: reply is a Bedrock call billed to your AWS account."
+  echo ""
+fi
+
+# Prefer the project virtualenv; fall back to whatever python3 is on PATH.
+if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+  PYTHON="$REPO_ROOT/.venv/bin/python"
+else
+  PYTHON="python3"
+fi
 
 if [ "${SKIP_TESTS:-0}" = "1" ]; then
   echo "Skipping unit tests (SKIP_TESTS=1)."
 else
-  echo "Running unit tests..."
-  PYTHONPATH=src python3 -m pytest tests/ -q
+  if ! PYTHONPATH=src "$PYTHON" -c "import pytest, boto3, moto" >/dev/null 2>&1; then
+    echo "The test dependencies are missing — run ./scripts/setup_dev.sh" >&2
+    exit 1
+  fi
+  echo "Running unit tests with $PYTHON..."
+  PYTHONPATH=src "$PYTHON" -m pytest tests/ -q
 fi
 
 PARAMETER_OVERRIDES=(
