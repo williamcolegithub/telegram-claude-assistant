@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Set CloudWatch log retention for the three Lambda log groups.
+# Set CloudWatch log retention for the Lambda log groups.
 #
 # Usage: ./set_log_retention.sh
 #
@@ -28,6 +28,7 @@ LOG_GROUPS=(
   "/aws/lambda/sms-assistant-inbound-${ENVIRONMENT}"
   "/aws/lambda/sms-assistant-telegram-inbound-${ENVIRONMENT}"
   "/aws/lambda/sms-assistant-outbound-${ENVIRONMENT}"
+  "/aws/lambda/sms-assistant-registration-status-${ENVIRONMENT}"
 )
 
 for LOG_GROUP in "${LOG_GROUPS[@]}"; do

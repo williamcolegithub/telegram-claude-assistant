@@ -1,0 +1,20 @@
+{
+  "version": "0",
+  "id": "d2e8812b-d34c-90f9-a8a9-3f18e15d1db9",
+  "detail-type": "Registration Status Change",
+  "source": "aws.sms-voice",
+  "account": "111122223333",
+  "time": "2025-09-26T17:42:25Z",
+  "region": "us-east-1",
+  "resources": ["arn:aws:sms-voice:us-east-1:111122223333:registration/registration-30a16a8b7cec478a8e37febbb9005348"],
+  "detail": {
+    "registrationDetails": {
+      "registrationId": "registration-30a16a8b7cec478a8e37febbb9005348",
+      "registrationVersionNumber": 1,
+      "registrationType": "US_TOLL_FREE_REGISTRATION",
+      "registrationStatusChangeTimestamp": 1758908543000,
+      "currentStatus": "REVIEWING"
+    },
+    "registrationArn": "arn:aws:sms-voice:us-east-1:111122223333:registration/registration-30a16a8b7cec478a8e37febbb9005348"
+  }
+}

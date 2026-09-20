@@ -204,6 +204,35 @@ Resources:
             Path: /telegram/webhook
             Method: POST
 
+  # --- Phone number registration alerts ---
+  RegistrationStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-registration-status-${Environment}
+      Handler: handlers.registration_status.lambda_handler
+      CodeUri: src/
+      Timeout: 30
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+          TELEGRAM_ALLOWED_CHAT_IDS: !Ref AllowedTelegramChatIds
+      Policies:
+        - Statement:
+            - Sid: ReadRegistrationVersions
+              Effect: Allow
+              Action:
+                - sms-voice:DescribeRegistrationVersions
+              Resource: "*"
+      Events:
+        RegistrationStatusChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.sms-voice
+              detail-type:
+                - Registration Status Change
+
 Outputs:
   InboundSMSTopicArn:
     Description: SNS Topic ARN for two-way SMS configuration

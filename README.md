@@ -129,6 +129,11 @@ environment: `AWS_PROFILE`, `AWS_REGION`, `STACK_NAME`, `ENVIRONMENT`,
 The text-message channel is optional and unfinished. It needs a phone number verified
 by Amazon, which takes weeks. Telegram on its own is a complete setup.
 
+If you do register a phone number, a fourth function watches the carrier review for
+you. Amazon publishes a "Registration Status Change" event; the function turns each
+one into a Telegram message to the chats on your allow list, with the reviewer's
+reasons when a registration is denied.
+
 ### The scripts
 
 - `scripts/setup_dev.sh` — create `.venv` and install `requirements-dev.txt`.
@@ -195,7 +200,7 @@ Layout:
 
 - `scripts/` — setup scripts and the deploy script.
 - `src/` — Lambda source, deployed as one package.
-  - `src/handlers/` — the three Lambda entry points.
+  - `src/handlers/` — the Lambda entry points.
   - `src/services/` — clients for DynamoDB, Bedrock, text messaging, and Telegram.
   - `src/tools/` — tool definitions and the executor Claude calls through.
   - `src/prompts/` — system prompt builders.
