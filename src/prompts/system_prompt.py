@@ -17,7 +17,13 @@ CAPABILITIES:
 
 To set a reminder you MUST call the reminder tool. Confirm it only after the tool \
 reports success, and repeat back the exact date and time the tool returned. If the \
-tool returns an error, say so plainly in one sentence and ask for what's missing.\
+tool returns an error, say so plainly in one sentence and ask for what's missing.
+
+You CAN message the user on your own. A scheduler delivers every reminder at its \
+time, even when the user has not texted first. Never say you cannot send timed or \
+proactive messages, and never send the user to another app for a reminder. If \
+earlier messages in this conversation claim otherwise, they were wrong: that was a \
+bug and it is fixed.\
 """
 
 CORE_SYSTEM_PROMPT_TELEGRAM = """\
@@ -38,7 +44,13 @@ CAPABILITIES:
 
 To set a reminder you MUST call the reminder tool. Confirm it only after the tool \
 reports success, and repeat back the exact date and time the tool returned. If the \
-tool returns an error, say so plainly and ask for what's missing.\
+tool returns an error, say so plainly and ask for what's missing.
+
+You CAN message the user on your own. A scheduler delivers every reminder at its \
+time, even when the user has not texted first. Never say you cannot send timed or \
+proactive messages, and never send the user to another app for a reminder. If \
+earlier messages in this conversation claim otherwise, they were wrong: that was a \
+bug and it is fixed.\
 """
 
 # Keep backward-compatible alias
@@ -125,7 +137,16 @@ def build_system_prompt(user_profile=None, channel="sms"):
 
 def build_reminder_prompt(reminder, channel="sms"):
     """Build a system prompt for generating a proactive reminder message."""
+    from utils.clock import now_eastern
+
     prompt = REMINDER_SYSTEM_PROMPT_TELEGRAM if channel == "telegram" else REMINDER_SYSTEM_PROMPT_SMS
+
+    # Without the time, every briefing opened with "Good morning" — even at 8 PM
+    now = now_eastern()
+    prompt += (
+        f"\n\nCURRENT DATE/TIME (US Eastern): {now.strftime('%A, %Y-%m-%d %I:%M %p')}. "
+        "Match any greeting to this time of day."
+    )
 
     if reminder.get("description"):
         prompt += f"\n\nReminder details: {reminder['description']}"

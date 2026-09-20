@@ -61,3 +61,21 @@ def test_build_system_prompt_picks_channel_prompt():
         "You are a helpful Telegram assistant."
     )
     assert build_system_prompt().startswith("You are a helpful SMS assistant.")
+
+
+def test_core_prompts_say_the_bot_can_message_on_its_own():
+    # The bot once told the user it could not send timed messages, then kept
+    # repeating that from its own chat history. The prompt must overrule it.
+    for prompt in (CORE_SYSTEM_PROMPT_SMS, CORE_SYSTEM_PROMPT_TELEGRAM):
+        assert "You CAN message the user on your own" in prompt
+        assert "Never say you cannot send timed or proactive messages" in prompt
+        assert "they were wrong" in prompt
+
+
+def test_reminder_prompt_carries_the_current_time():
+    from prompts.system_prompt import build_reminder_prompt
+
+    for channel in ("sms", "telegram"):
+        prompt = build_reminder_prompt({"description": "Stretch"}, channel=channel)
+        assert "CURRENT DATE/TIME (US Eastern)" in prompt
+        assert "Match any greeting to this time of day" in prompt
