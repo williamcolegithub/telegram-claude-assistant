@@ -107,9 +107,25 @@ export AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" STACK_NAME
 echo ""
 "$REPO_ROOT/scripts/setup_webhook_secret.sh"
 
+# sam build needs the Lambda runtime's Python (3.12) on PATH. Without it,
+# build inside the official Lambda container instead, which needs Docker.
+BUILD_ARGS=()
+if ! command -v python3.12 >/dev/null 2>&1; then
+  if docker info >/dev/null 2>&1; then
+    echo ""
+    echo "python3.12 is not on PATH, so the build will run in a container."
+    BUILD_ARGS+=(--use-container)
+  else
+    echo "sam build needs python3.12 on PATH, or Docker running." >&2
+    echo "Install one: 'uv python install 3.12' or 'brew install python@3.12'." >&2
+    exit 1
+  fi
+fi
+
 echo ""
 echo "Building..."
-sam build
+# The ${arr[@]+...} form keeps an empty array safe under 'set -u' on bash 3.2
+sam build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 echo ""
 echo "Deploying stack $STACK_NAME to $REGION (environment: $ENVIRONMENT)..."

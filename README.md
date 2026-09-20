@@ -89,8 +89,10 @@ fired. A reminder that fails to send three times is parked with `status="failed"
 
 ## Set it up yourself
 
-You need an AWS account, the AWS CLI with a configured profile, the AWS SAM CLI, and
-Python 3.12 or newer.
+You need an AWS account, the AWS CLI with a configured profile, and the AWS SAM CLI.
+The build needs Python 3.12 on your PATH, because that is the Lambda runtime; without
+it the deploy script builds in a container, which needs Docker running. The tests run
+on any Python 3.12 or newer.
 
 1. **Enable Claude in Bedrock.** In the Amazon Bedrock console, in the region you will
    deploy to, request model access for the Claude model you want. The default is
