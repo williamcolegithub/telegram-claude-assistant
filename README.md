@@ -33,15 +33,14 @@ Illustration, not a transcript.
 
 ```
 you: remind me to take the trash out at 7:30 tonight, and keep bugging me until I do it
-bot: Set. I'll ping you Friday 2026-09-19 07:30 PM US Eastern, then every 5 minutes
+bot: Set. I'll ping you Saturday 2026-09-19 07:30 PM US Eastern, then every 5 minutes
      until you tell me it's done (up to 12 follow-ups).
 
      ...
 
 bot: Trash night — bins out front before you settle in.   [Done] [Snooze 10 min]
 bot: Still on: take the trash out                          [Done] [Snooze 10 min]
-     (you tap Done)
-bot: Done
+     (you tap Done: the button shows "Done", the buttons disappear, the nagging stops)
 
 you: add batteries and paper towels to my hardware list
 bot: Added. Hardware list is now: light bulbs, furnace filter, batteries, paper towels.
