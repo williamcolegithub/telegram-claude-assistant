@@ -15,8 +15,12 @@ from services.telegram_client import send_telegram_message
 from prompts.system_prompt import build_reminder_prompt
 from utils.clock import (
     in_quiet_hours,
+    next_nag_fire,
     now_utc,
     reminder_is_briefing,
+    reminder_nag_count,
+    reminder_nag_max,
+    reminder_nags,
     reminder_schedule_kind,
     next_fire_after_send,
     reminder_fire_time,
@@ -28,6 +32,15 @@ logger.setLevel(logging.INFO)
 
 # Failed sends are retried on later runs; after this many the reminder is parked.
 MAX_SEND_ATTEMPTS = 3
+
+# Where a send sits in a nag cycle: the first one, a follow-up, or the last one
+# the cap allows. None means the reminder does not nag.
+NAG_FIRST = "first"
+NAG_FOLLOW_UP = "follow_up"
+NAG_LAST = "last"
+
+# How long a snooze button waits, in minutes.
+SNOOZE_MINUTES = 10
 
 
 def lambda_handler(event, context):
@@ -76,23 +89,19 @@ def _process_reminder(reminder, now):
 
     # Write the post-send state first, conditional on nothing else having
     # claimed this reminder. Legacy rows are migrated by this same write.
-    next_fire = next_fire_after_send(reminder, now, fire_at)
+    stage = _nag_stage(reminder)
     new_state = {
         "schedule_kind": reminder_schedule_kind(reminder),
         "briefing": "true" if reminder_is_briefing(reminder) else "false",
     }
-    if next_fire is None:
-        new_state["active"] = "false"
-        new_state["next_fire_at"] = fire_at.isoformat()
-    else:
-        new_state["next_fire_at"] = next_fire.isoformat()
+    new_state.update(_post_send_schedule(reminder, now, fire_at, stage))
 
     if not claim_reminder(user_id, data_type, expected, new_state):
         logger.info("Reminder %s/%s already claimed by another run", user_id, data_type)
         return False
 
     try:
-        _send_reminder(reminder, user_id)
+        _send_reminder(reminder, user_id, stage)
     except Exception:
         logger.exception("Reminder send failed for %s/%s", user_id, data_type)
         _record_failure(reminder, user_id, data_type, fire_at)
@@ -104,14 +113,58 @@ def _process_reminder(reminder, now):
     return True
 
 
-def _send_reminder(reminder, user_id):
+def _nag_stage(reminder):
+    """Where this send sits in the nag cycle, or None when the reminder is plain."""
+    if not reminder_nags(reminder):
+        return None
+
+    count = reminder_nag_count(reminder)
+    if count >= reminder_nag_max(reminder):
+        return NAG_LAST
+    if count == 0 or reminder.get("awaiting_dismissal") != "true":
+        return NAG_FIRST
+    return NAG_FOLLOW_UP
+
+
+def _post_send_schedule(reminder, now, fire_at, stage):
+    """The schedule attributes the claim writes for this send.
+
+    A nag cycle that still has follow-ups left comes back one interval later
+    and keeps the reminder active. Anything else — including the send that
+    reaches the cap — goes back to the reminder's ordinary schedule.
+    """
+    if stage in (NAG_FIRST, NAG_FOLLOW_UP):
+        return {
+            "active": "true",
+            "next_fire_at": next_nag_fire(reminder, now).isoformat(),
+            "nag_count": reminder_nag_count(reminder) + 1,
+            "awaiting_dismissal": "true",
+        }
+
+    state = {}
+    if stage == NAG_LAST:
+        state["nag_count"] = 0
+        state["awaiting_dismissal"] = "false"
+
+    next_fire = next_fire_after_send(reminder, now, fire_at)
+    if next_fire is None:
+        state["active"] = "false"
+        state["next_fire_at"] = fire_at.isoformat()
+    else:
+        state["next_fire_at"] = next_fire.isoformat()
+    return state
+
+
+def _send_reminder(reminder, user_id, stage=None):
     """Generate the reminder message and deliver it on the user's channel."""
     channel = "telegram" if user_id.startswith("tg:") else "sms"
-    message = _generate_message(reminder, user_id, channel)
+    message = _nag_message(reminder, channel, stage) or _generate_message(
+        reminder, user_id, channel
+    )
 
     if channel == "telegram":
         chat_id = user_id[3:]  # strip "tg:" prefix
-        send_telegram_message(chat_id, message)
+        send_telegram_message(chat_id, message, _reminder_buttons(reminder, stage))
     else:
         send_sms(user_id, message)
 
@@ -123,6 +176,48 @@ def _send_reminder(reminder, user_id):
         save_message(user_id, "assistant", message)
     except Exception:
         logger.exception("Could not save sent reminder to history for %s", user_id)
+
+
+def _nag_message(reminder, channel, stage):
+    """Fixed text for a nag follow-up, or "" when the message needs Claude.
+
+    Only the first send of a cycle is worth a model call; the repeats say the
+    same short thing, which also keeps a forgotten reminder cheap.
+    """
+    if stage not in (NAG_FOLLOW_UP, NAG_LAST):
+        return ""
+
+    description = reminder.get("description", "")
+    telegram = channel == "telegram"
+
+    if stage == NAG_LAST:
+        prefix = "⏰ Last call: " if telegram else "Last call: "
+        return f"{prefix}{description}. I'll stop reminding you now."
+
+    prefix = "⏰ Still on: " if telegram else "Still on: "
+    text = f"{prefix}{description}"
+    # The text channel has no buttons, so it needs a way to stop the nagging.
+    return text if telegram else text + '\nReply "done" to stop.'
+
+
+def _reminder_buttons(reminder, stage):
+    """The inline keyboard for a Telegram reminder, or None when it gets none.
+
+    Nagging reminders need Done; anything the user picked a time for gets a
+    Snooze. Interval reminders and briefings get neither.
+    """
+    data_type = reminder.get("data_type", "")
+    if not data_type.startswith("reminder#") or reminder_is_briefing(reminder):
+        return None
+
+    reminder_id = data_type.split("#", 1)[1]
+    snooze = (f"\U0001F4A4 Snooze {SNOOZE_MINUTES} min", f"rs:{reminder_id}:{SNOOZE_MINUTES}")
+
+    if stage:
+        return [[("✅ Done", f"rd:{reminder_id}"), snooze]]
+    if reminder_schedule_kind(reminder) in ("once", "daily"):
+        return [[snooze]]
+    return None
 
 
 def _generate_message(reminder, user_id, channel):
@@ -161,12 +256,20 @@ def _record_failure(reminder, user_id, data_type, fire_at):
         )
         return
 
+    restored = {}
+    if reminder_nags(reminder):
+        # The claim already counted this send. Put the counters back, or a send
+        # that never arrived would use up one of the user's follow-ups.
+        restored["nag_count"] = reminder_nag_count(reminder)
+        restored["awaiting_dismissal"] = reminder.get("awaiting_dismissal", "false")
+
     update_user_data(
         user_id,
         data_type,
         attempts=attempts,
         active="true",
         next_fire_at=fire_at.isoformat(),
+        **restored,
     )
 
 

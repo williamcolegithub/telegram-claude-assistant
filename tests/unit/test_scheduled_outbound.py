@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -110,7 +110,8 @@ def test_routes_a_telegram_reminder():
         result = lambda_handler({}, None)
 
     assert result["remindersSent"] == 1
-    h.telegram.assert_called_once_with("987654321", "Time to drink some water!")
+    # Interval reminders get no buttons.
+    h.telegram.assert_called_once_with("987654321", "Time to drink some water!", None)
     h.sms.assert_not_called()
 
 
@@ -394,3 +395,206 @@ def test_build_context_prompt_includes_history(mock_profile, mock_history, mock_
 
     assert "What should I eat today?" in prompt
     assert "grilled chicken" in prompt
+
+
+# --- nagging: "remind me until I dismiss it" ---
+
+def _nagging(phone="+15551234567", **attrs):
+    """A due reminder that repeats until the user dismisses it."""
+    fields = {
+        "schedule_kind": "once",
+        "briefing": "false",
+        "nag": "true",
+        "nag_interval_minutes": 5,
+        "nag_max": 3,
+        "nag_count": 0,
+        "awaiting_dismissal": "false",
+        "next_fire_at": NOW.isoformat(),
+    }
+    fields.update(attrs)
+    return _reminder(phone=phone, **fields)
+
+
+def test_first_nag_send_claims_the_follow_up_slot():
+    with harness([_nagging()]) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+        # The first send is still written by Claude.
+        h.converse.assert_called_once()
+
+    state = h.claim.call_args[0][3]
+    assert parse_utc(state["next_fire_at"]) == NOW + timedelta(minutes=5)
+    assert state["nag_count"] == 1
+    assert state["awaiting_dismissal"] == "true"
+    assert state["active"] == "true"
+
+
+def test_follow_up_uses_fixed_text_and_makes_no_claude_call():
+    follow_up = _nagging(nag_count=1, awaiting_dismissal="true")
+    with harness([follow_up]) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+
+    h.converse.assert_not_called()
+    h.sms.assert_called_once_with("+15551234567", 'Still on: Drink water\nReply "done" to stop.')
+    state = h.claim.call_args[0][3]
+    assert state["nag_count"] == 2
+    assert state["awaiting_dismissal"] == "true"
+
+
+def test_telegram_follow_up_text_carries_the_emoji_and_no_reply_hint():
+    follow_up = _nagging(phone="tg:987654321", nag_count=1, awaiting_dismissal="true")
+    with harness([follow_up]) as h:
+        lambda_handler({}, None)
+
+    text = h.telegram.call_args[0][1]
+    assert text == "⏰ Still on: Drink water"
+    assert "Reply" not in text
+
+
+def test_capped_last_send_deactivates_a_one_off():
+    last = _nagging(nag_count=3, awaiting_dismissal="true")
+    with harness([last]) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+
+    h.converse.assert_not_called()
+    h.sms.assert_called_once_with(
+        "+15551234567", "Last call: Drink water. I'll stop reminding you now."
+    )
+    state = h.claim.call_args[0][3]
+    assert state["active"] == "false"
+    assert state["nag_count"] == 0
+    assert state["awaiting_dismissal"] == "false"
+
+
+def test_capped_last_send_reschedules_a_daily():
+    last = _nagging(
+        schedule_kind="daily", time_of_day="12:00", nag_count=3, awaiting_dismissal="true"
+    )
+    with harness([last]) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+
+    state = h.claim.call_args[0][3]
+    assert "active" not in state
+    assert parse_utc(state["next_fire_at"]) == _eastern(2026, 9, 20, 12, 0)
+    assert state["nag_count"] == 0
+    assert state["awaiting_dismissal"] == "false"
+
+
+def test_last_call_on_telegram_uses_the_emoji_wording():
+    last = _nagging(phone="tg:987654321", nag_count=3, awaiting_dismissal="true")
+    with harness([last]) as h:
+        lambda_handler({}, None)
+
+    assert h.telegram.call_args[0][1] == (
+        "⏰ Last call: Drink water. I'll stop reminding you now."
+    )
+
+
+def test_a_failed_nag_send_does_not_use_up_a_follow_up():
+    follow_up = _nagging(nag_count=1, awaiting_dismissal="true")
+    with harness([follow_up]) as h:
+        h.sms.side_effect = RuntimeError("telco down")
+        lambda_handler({}, None)
+
+    kwargs = h.update.call_args[1]
+    assert kwargs["nag_count"] == 1
+    assert kwargs["awaiting_dismissal"] == "true"
+    assert kwargs["next_fire_at"] == NOW.isoformat()
+
+
+def test_nagging_fires_during_quiet_hours():
+    # The user chose the time, and the cap bounds the noise.
+    night = _eastern(2026, 9, 19, 3, 0).astimezone(timezone.utc)
+    due = _nagging(next_fire_at=night.isoformat())
+    with harness([due], now=night) as h:
+        assert lambda_handler({}, None)["remindersSent"] == 1
+
+
+def test_nag_on_an_interval_reminder_is_ignored():
+    # Interval reminders already repeat, so the flag must not change anything.
+    due = _reminder(
+        schedule_kind="interval", interval_hours=6, briefing="false", nag="true",
+        next_fire_at=NOW.isoformat(),
+    )
+    with harness([due]) as h:
+        lambda_handler({}, None)
+
+    h.converse.assert_called_once()
+    state = h.claim.call_args[0][3]
+    assert "nag_count" not in state
+    assert parse_utc(state["next_fire_at"]) == NOW + timedelta(hours=6)
+
+
+def test_a_plain_reminder_keeps_its_old_behaviour():
+    due = _reminder(
+        schedule_kind="once", remind_at="2026-09-19T12:00", briefing="false",
+        next_fire_at=NOW.isoformat(),
+    )
+    with harness([due]) as h:
+        lambda_handler({}, None)
+
+    h.converse.assert_called_once()
+    state = h.claim.call_args[0][3]
+    assert state["active"] == "false"
+    assert "awaiting_dismissal" not in state
+
+
+# --- Telegram buttons ---
+
+def _buttons_of(harness_obj):
+    return harness_obj.telegram.call_args[0][2]
+
+
+def test_nag_reminders_get_done_and_snooze_on_every_send():
+    for count, awaiting in ((0, "false"), (1, "true"), (3, "true")):
+        due = _nagging(phone="tg:987654321", nag_count=count, awaiting_dismissal=awaiting)
+        with harness([due]) as h:
+            lambda_handler({}, None)
+
+        assert _buttons_of(h) == [
+            [("✅ Done", "rd:abc12345"), ("\U0001F4A4 Snooze 10 min", "rs:abc12345:10")]
+        ]
+
+
+def test_plain_one_off_and_daily_get_a_snooze_button():
+    for attrs in ({"schedule_kind": "once"}, {"schedule_kind": "daily", "time_of_day": "12:00"}):
+        due = _reminder(
+            phone="tg:987654321", briefing="false", next_fire_at=NOW.isoformat(), **attrs
+        )
+        with harness([due]) as h:
+            lambda_handler({}, None)
+
+        assert _buttons_of(h) == [[("\U0001F4A4 Snooze 10 min", "rs:abc12345:10")]]
+
+
+def test_interval_reminders_and_briefings_get_no_buttons():
+    interval = _reminder(
+        phone="tg:987654321", schedule_kind="interval", interval_hours=6,
+        briefing="false", next_fire_at=NOW.isoformat(),
+    )
+    briefing = _reminder(
+        phone="tg:987654321", schedule_kind="daily", time_of_day="12:00",
+        briefing="true", next_fire_at=NOW.isoformat(),
+    )
+    for due in (interval, briefing):
+        with harness([due]) as h:
+            lambda_handler({}, None)
+        assert _buttons_of(h) is None
+
+
+def test_callback_data_stays_inside_telegrams_64_byte_limit():
+    due = _nagging(phone="tg:987654321")
+    with harness([due]) as h:
+        lambda_handler({}, None)
+
+    for label, data in _buttons_of(h)[0]:
+        assert len(data.encode("utf-8")) <= 64
+
+
+def test_the_text_channel_gets_no_buttons():
+    due = _nagging()
+    with harness([due]) as h:
+        lambda_handler({}, None)
+
+    # send_sms takes the number and the text, and nothing else.
+    assert h.sms.call_args[0] == ("+15551234567", "Time to drink some water!")
+    h.telegram.assert_not_called()

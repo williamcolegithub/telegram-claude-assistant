@@ -358,7 +358,9 @@ def get_tool_config():
                         "every day at a local time (optionally narrowed with days_of_week); "
                         "interval_hours for every N hours. The result includes next_fire_local "
                         "— repeat that exact time back to the user when you confirm the "
-                        "reminder, so they can correct it if it's wrong."
+                        "reminder, so they can correct it if it's wrong. Set nag when the "
+                        "user wants to be chased until they confirm; the result then also "
+                        "includes a nag summary to read back."
                     ),
                     "inputSchema": {
                         "json": {
@@ -388,6 +390,18 @@ def get_tool_config():
                                 "briefing": {
                                     "type": "boolean",
                                     "description": "Set true only when the user asks for a briefing or check-in that should review their tasks, lists, and notes. Leave it off for ordinary nudges like 'lift weights'.",
+                                },
+                                "nag": {
+                                    "type": "boolean",
+                                    "description": "Set true when the user wants to be reminded again and again until they confirm — 'keep reminding me', 'until I dismiss it', 'nag me', 'don't let me ignore it'. Works with remind_at or daily_at only, never with interval_hours.",
+                                },
+                                "nag_interval_minutes": {
+                                    "type": "integer",
+                                    "description": "Only with nag: minutes between follow-ups, 1 to 120. Defaults to 5.",
+                                },
+                                "nag_max": {
+                                    "type": "integer",
+                                    "description": "Only with nag: how many follow-ups to send after the first one, 1 to 30. Defaults to 12. It stops there even if the user never answers.",
                                 },
                             },
                             "required": ["description"],
@@ -427,6 +441,57 @@ def get_tool_config():
                                 "description": {
                                     "type": "string",
                                     "description": "All or part of the reminder's description, if you don't have its id.",
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+            {
+                "toolSpec": {
+                    "name": "dismiss_reminder",
+                    "description": (
+                        "Acknowledge a reminder that is waiting to be dismissed, so it "
+                        "stops coming back. Call this when the user says they did it — "
+                        "'done', 'did it', 'got it', 'ok', 'stop'. With no reminder_id it "
+                        "dismisses everything awaiting dismissal, which is normally the "
+                        "one that just fired. Dismissing something that wasn't waiting "
+                        "changes nothing and is not an error."
+                    ),
+                    "inputSchema": {
+                        "json": {
+                            "type": "object",
+                            "properties": {
+                                "reminder_id": {
+                                    "type": "string",
+                                    "description": "The id of the reminder to dismiss. Leave it out to dismiss whatever is awaiting dismissal.",
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+            {
+                "toolSpec": {
+                    "name": "snooze_reminder",
+                    "description": (
+                        "Push a reminder out by a few minutes when the user asks for more "
+                        "time — 'not now', 'in 10 minutes', 'later'. With no reminder_id it "
+                        "snoozes whatever is awaiting dismissal; if nothing is, you get an "
+                        "error and should ask the user which reminder they mean. This also "
+                        "re-arms a one-off reminder that already fired."
+                    ),
+                    "inputSchema": {
+                        "json": {
+                            "type": "object",
+                            "properties": {
+                                "reminder_id": {
+                                    "type": "string",
+                                    "description": "The id of the reminder to snooze. Leave it out to snooze whatever is awaiting dismissal.",
+                                },
+                                "minutes": {
+                                    "type": "integer",
+                                    "description": "How long to wait, 1 to 720 minutes. Defaults to 10.",
                                 },
                             },
                         }

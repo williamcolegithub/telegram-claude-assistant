@@ -5,7 +5,7 @@ def test_get_tool_config_returns_valid_structure():
     config = get_tool_config()
     assert "tools" in config
     assert isinstance(config["tools"], list)
-    assert len(config["tools"]) == 19
+    assert len(config["tools"]) == 21
 
 
 def test_each_tool_has_required_fields():
@@ -30,6 +30,8 @@ def test_each_tool_has_required_fields():
         "create_reminder",
         "list_reminders",
         "delete_reminder",
+        "dismiss_reminder",
+        "snooze_reminder",
     }
     actual_names = set()
 
@@ -102,3 +104,26 @@ def test_delete_reminder_accepts_id_or_description():
 def test_list_reminders_takes_no_input():
     schema = _spec("list_reminders")["inputSchema"]["json"]
     assert schema["properties"] == {}
+
+
+def test_create_reminder_offers_nagging():
+    props = _spec("create_reminder")["inputSchema"]["json"]["properties"]
+    assert props["nag"]["type"] == "boolean"
+    assert props["nag_interval_minutes"]["type"] == "integer"
+    assert props["nag_max"]["type"] == "integer"
+    # The phrases the user actually says must be in the description Claude reads.
+    nag_description = props["nag"]["description"]
+    for phrase in ("keep reminding me", "until I dismiss it", "nag me", "don't let me ignore it"):
+        assert phrase in nag_description
+
+
+def test_dismiss_reminder_takes_an_optional_id():
+    schema = _spec("dismiss_reminder")["inputSchema"]["json"]
+    assert set(schema["properties"]) == {"reminder_id"}
+    assert "required" not in schema
+
+
+def test_snooze_reminder_takes_an_optional_id_and_minutes():
+    schema = _spec("snooze_reminder")["inputSchema"]["json"]
+    assert set(schema["properties"]) == {"reminder_id", "minutes"}
+    assert "required" not in schema

@@ -21,6 +21,18 @@ DAYS_OF_WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 # Default interval for a legacy recurring row that never stored one.
 DEFAULT_INTERVAL_HOURS = 1
 
+# Nagging: a reminder that comes back until the user dismisses it. The cap is a
+# safety net, so a reminder the user never answers cannot run all night.
+NAG_INTERVAL_MINUTES = 5
+NAG_MIN_INTERVAL_MINUTES = 1
+NAG_MAX_INTERVAL_MINUTES = 120
+NAG_MAX_FOLLOW_UPS = 12
+NAG_MIN_FOLLOW_UPS = 1
+NAG_MAX_FOLLOW_UPS_LIMIT = 30
+
+# Only once and daily reminders nag; interval reminders already repeat.
+NAG_SCHEDULE_KINDS = ("once", "daily")
+
 LOCAL_TIME_FORMAT = "%A %Y-%m-%d %I:%M %p US Eastern"
 
 
@@ -208,6 +220,50 @@ def reminder_fire_time(reminder, now):
     except ValueError:
         return None
     return apply_quiet_hours(base + timedelta(hours=reminder_interval_hours(reminder)))
+
+
+def reminder_nags(reminder):
+    """True when this reminder repeats until the user dismisses it."""
+    return (
+        reminder.get("nag") == "true"
+        and reminder_schedule_kind(reminder) in NAG_SCHEDULE_KINDS
+    )
+
+
+def _positive_int(value, default):
+    """Read a stored number, falling back to the default for anything unusable."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def reminder_nag_interval_minutes(reminder):
+    """Minutes between follow-ups for a nagging reminder."""
+    return _positive_int(reminder.get("nag_interval_minutes"), NAG_INTERVAL_MINUTES)
+
+
+def reminder_nag_max(reminder):
+    """Maximum number of follow-ups after the first send."""
+    return _positive_int(reminder.get("nag_max"), NAG_MAX_FOLLOW_UPS)
+
+
+def reminder_nag_count(reminder):
+    """Sends so far in the current nag cycle — 0 when the reminder is idle."""
+    try:
+        count = int(reminder.get("nag_count", 0))
+    except (TypeError, ValueError):
+        return 0
+    return max(count, 0)
+
+
+def next_nag_fire(reminder, now):
+    """When the next follow-up of a nagging reminder is due.
+
+    Quiet hours do not apply: the user chose the time, and the cap bounds the noise.
+    """
+    return now + timedelta(minutes=reminder_nag_interval_minutes(reminder))
 
 
 def next_fire_after_send(reminder, now, fire_at):

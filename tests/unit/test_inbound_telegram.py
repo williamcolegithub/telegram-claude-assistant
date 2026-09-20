@@ -2,9 +2,20 @@ import json
 import os
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from handlers.inbound_telegram import lambda_handler
 
 SECRET = "test-webhook-secret"
+
+
+@pytest.fixture(autouse=True)
+def no_pending_reminders():
+    """Keep the pending-reminder lookup off DynamoDB in every test here."""
+    with patch(
+        "handlers.inbound_telegram.pending_dismissal_reminders", return_value=[]
+    ) as mock:
+        yield mock
 
 
 def _make_telegram_event(
@@ -333,3 +344,223 @@ def test_empty_reply_uses_fallback(
     assert sent_text.strip()
     # The fallback is saved as the assistant message, not an empty string
     mock_save.assert_any_call("tg:111222333", "assistant", sent_text)
+
+
+# --- Pending reminders reach the prompt ---
+
+
+@patch("handlers.inbound_telegram.send_telegram_message")
+@patch("handlers.inbound_telegram.converse", return_value="Hi")
+@patch("handlers.inbound_telegram.get_user_profile", return_value=None)
+@patch("handlers.inbound_telegram.get_conversation_history", return_value=[])
+@patch("handlers.inbound_telegram.save_message")
+def test_pending_reminders_are_passed_to_the_prompt(
+    mock_save, mock_history, mock_profile, mock_converse, mock_telegram,
+    no_pending_reminders,
+):
+    no_pending_reminders.return_value = [
+        {"reminder_id": "abc12345", "description": "Take meds"}
+    ]
+    event = _make_telegram_event(chat_id=111222333)
+
+    with _with_secret():
+        lambda_handler(event, None)
+
+    no_pending_reminders.assert_called_once_with("tg:111222333")
+    system_prompt = mock_converse.call_args[0][0]
+    assert "REMINDERS AWAITING DISMISSAL:" in system_prompt
+    assert "Take meds" in system_prompt
+
+
+# --- Button presses ---
+
+
+def _callback_event(data="rd:abc12345", chat_id=987654321, secret=SECRET, message_id=42):
+    event = {
+        "body": json.dumps({
+            "update_id": 123456790,
+            "callback_query": {
+                "id": "cb-1",
+                "from": {"id": chat_id, "first_name": "Sam"},
+                "message": {
+                    "message_id": message_id,
+                    "chat": {"id": chat_id, "type": "private"},
+                },
+                "data": data,
+            },
+        })
+    }
+    if secret is not None:
+        event["headers"] = {"x-telegram-bot-api-secret-token": secret}
+    return event
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.converse")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.dismiss_reminder")
+def test_done_button_dismisses_and_reports_back(
+    mock_dismiss, mock_save, mock_converse, mock_answer, mock_remove
+):
+    mock_dismiss.return_value = {
+        "status": "dismissed",
+        "count": 1,
+        "dismissed": [{"reminder_id": "abc12345", "description": "Take meds"}],
+    }
+    event = _callback_event(chat_id=111222333)
+
+    with _with_secret(TELEGRAM_ALLOWED_CHAT_IDS="111222333"):
+        result = lambda_handler(event, None)
+
+    assert result["statusCode"] == 200
+    mock_dismiss.assert_called_once_with("tg:111222333", "abc12345")
+    mock_answer.assert_called_once_with("cb-1", "Done ✅")
+    mock_remove.assert_called_once_with("111222333", 42)
+    mock_save.assert_called_once_with(
+        "tg:111222333", "assistant", "✅ Marked done: Take meds"
+    )
+    # A button press never costs a model call.
+    mock_converse.assert_not_called()
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.converse")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.snooze_reminder")
+def test_snooze_button_snoozes_and_reports_back(
+    mock_snooze, mock_save, mock_converse, mock_answer, mock_remove
+):
+    mock_snooze.return_value = {
+        "status": "snoozed",
+        "minutes": 10,
+        "count": 1,
+        "snoozed": [{"reminder_id": "abc12345", "description": "Take meds"}],
+    }
+    event = _callback_event(data="rs:abc12345:10", chat_id=111222333)
+
+    with _with_secret(TELEGRAM_ALLOWED_CHAT_IDS="111222333"):
+        result = lambda_handler(event, None)
+
+    assert result["statusCode"] == 200
+    mock_snooze.assert_called_once_with("tg:111222333", "abc12345", 10)
+    mock_answer.assert_called_once_with("cb-1", "Snoozed 10 min \U0001F4A4")
+    mock_save.assert_called_once_with(
+        "tg:111222333", "assistant", "\U0001F4A4 Snoozed 10 min: Take meds"
+    )
+    mock_converse.assert_not_called()
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.dismiss_reminder")
+def test_unknown_reminder_gets_the_stale_toast(
+    mock_dismiss, mock_save, mock_answer, mock_remove
+):
+    mock_dismiss.return_value = {"error": "No reminder with id 'abc12345'."}
+
+    with _with_secret():
+        result = lambda_handler(_callback_event(), None)
+
+    assert result["statusCode"] == 200
+    mock_answer.assert_called_once_with("cb-1", "That reminder is no longer active")
+    mock_save.assert_not_called()
+    # The keyboard still comes off the stale message.
+    mock_remove.assert_called_once()
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.snooze_reminder")
+@patch("handlers.inbound_telegram.dismiss_reminder")
+@pytest.mark.parametrize(
+    "data", ["", "nonsense", "rd", "rd:", "rd:a:b", "rs:abc12345", "xx:abc12345"]
+)
+def test_malformed_callback_data_never_raises(
+    mock_dismiss, mock_snooze, mock_save, mock_answer, mock_remove, data
+):
+    with _with_secret():
+        result = lambda_handler(_callback_event(data=data), None)
+
+    assert result["statusCode"] == 200
+    mock_answer.assert_called_once_with("cb-1", "That reminder is no longer active")
+    mock_save.assert_not_called()
+    if data != "rd:":
+        mock_dismiss.assert_not_called()
+    mock_snooze.assert_not_called()
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.dismiss_reminder", side_effect=RuntimeError("dynamo"))
+def test_a_failing_dismiss_still_answers_the_button(
+    mock_dismiss, mock_save, mock_answer, mock_remove
+):
+    with _with_secret():
+        result = lambda_handler(_callback_event(), None)
+
+    assert result["statusCode"] == 200
+    mock_answer.assert_called_once_with("cb-1", "That reminder is no longer active")
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.converse")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.dismiss_reminder")
+def test_button_press_from_a_blocked_chat_is_ignored(
+    mock_dismiss, mock_save, mock_converse, mock_answer, mock_remove
+):
+    """The allow list covers button presses too."""
+    event = _callback_event(chat_id=555)
+
+    with _with_secret(TELEGRAM_ALLOWED_CHAT_IDS="111222333"):
+        result = lambda_handler(event, None)
+
+    assert result["statusCode"] == 200
+    mock_dismiss.assert_not_called()
+    mock_answer.assert_not_called()
+    mock_remove.assert_not_called()
+    mock_save.assert_not_called()
+    mock_converse.assert_not_called()
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.save_message")
+@patch("handlers.inbound_telegram.dismiss_reminder")
+def test_button_press_without_the_secret_header_is_rejected(
+    mock_dismiss, mock_save, mock_answer, mock_remove
+):
+    """The secret check runs before anything else, button presses included."""
+    with _with_secret():
+        result = lambda_handler(_callback_event(secret=None), None)
+
+    assert result["statusCode"] == 403
+    mock_dismiss.assert_not_called()
+    mock_answer.assert_not_called()
+    mock_save.assert_not_called()
+
+
+@patch("handlers.inbound_telegram.remove_buttons")
+@patch("handlers.inbound_telegram.answer_callback_query")
+@patch("handlers.inbound_telegram.save_message", side_effect=RuntimeError("dynamo"))
+@patch("handlers.inbound_telegram.dismiss_reminder")
+def test_a_failing_history_write_does_not_break_the_button(
+    mock_dismiss, mock_save, mock_answer, mock_remove
+):
+    mock_dismiss.return_value = {
+        "status": "dismissed",
+        "count": 1,
+        "dismissed": [{"reminder_id": "abc12345", "description": "Take meds"}],
+    }
+
+    with _with_secret():
+        result = lambda_handler(_callback_event(), None)
+
+    assert result["statusCode"] == 200
+    mock_answer.assert_called_once_with("cb-1", "Done ✅")

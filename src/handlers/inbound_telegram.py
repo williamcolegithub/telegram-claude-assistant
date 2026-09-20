@@ -6,7 +6,16 @@ from utils.telegram_parser import parse_telegram_webhook
 from utils.conversation import trim_conversation_history
 from services.dynamo_client import save_message, get_conversation_history, get_user_profile
 from services.bedrock_client import converse
-from services.telegram_client import send_telegram_message
+from services.telegram_client import (
+    answer_callback_query,
+    remove_buttons,
+    send_telegram_message,
+)
+from tools.tool_executor import (
+    dismiss_reminder,
+    pending_dismissal_reminders,
+    snooze_reminder,
+)
 from prompts.system_prompt import build_system_prompt
 
 logger = logging.getLogger()
@@ -18,6 +27,9 @@ SECRET_TOKEN_HEADER = "x-telegram-bot-api-secret-token"
 
 APOLOGY_TEXT = "Sorry, something went wrong on my side. Please try again."
 EMPTY_REPLY_TEXT = "Sorry, I didn't have an answer for that. Could you rephrase?"
+
+# Toast text shown on the button itself. Telegram gives it one short line.
+STALE_BUTTON_TEXT = "That reminder is no longer active"
 
 
 def lambda_handler(event, context):
@@ -39,6 +51,11 @@ def lambda_handler(event, context):
         if not _is_allowed_chat(chat_id):
             return {"statusCode": 200}
 
+        # A button press is handled here and answered without asking Claude.
+        if msg.get("callback_id"):
+            _handle_button(msg)
+            return {"statusCode": 200}
+
         if not text:
             logger.info("Ignoring non-text Telegram update")
             return {"statusCode": 200}
@@ -52,9 +69,12 @@ def lambda_handler(event, context):
         history = get_conversation_history(user_id)
         history = trim_conversation_history(history)
         profile = get_user_profile(user_id)
+        pending = pending_dismissal_reminders(user_id)
 
         # Generate response
-        system_prompt = build_system_prompt(user_profile=profile, channel="telegram")
+        system_prompt = build_system_prompt(
+            user_profile=profile, channel="telegram", pending_reminders=pending
+        )
         reply = converse(system_prompt, history, user_id=user_id)
 
         # Never send an empty message — Telegram rejects those
@@ -74,6 +94,67 @@ def lambda_handler(event, context):
 
     # Always return 200 to prevent Telegram retries
     return {"statusCode": 200}
+
+
+def _handle_button(msg):
+    """Run a Done or Snooze button press. No Claude call, and never raises.
+
+    The toast goes back on the button, the keyboard comes off the message it
+    belonged to, and a line goes into the history so later replies know what
+    happened.
+    """
+    toast, history_line = STALE_BUTTON_TEXT, ""
+    try:
+        toast, history_line = _run_button_action(
+            msg["user_id"], msg.get("callback_data", "")
+        )
+    except Exception:
+        logger.exception("Button press failed for %s", msg.get("user_id"))
+
+    answer_callback_query(msg["callback_id"], toast)
+    remove_buttons(msg["chat_id"], msg.get("message_id"))
+
+    if history_line:
+        try:
+            save_message(msg["user_id"], "assistant", history_line)
+        except Exception:
+            logger.exception("Could not save button result for %s", msg["user_id"])
+
+
+def _run_button_action(user_id, data):
+    """Apply one button press. Returns the (toast, history line) to show.
+
+    Malformed or stale callback data gets the "no longer active" toast and
+    writes nothing.
+    """
+    parts = data.split(":")
+
+    if parts[0] == "rd" and len(parts) == 2:
+        result = dismiss_reminder(user_id, parts[1])
+        if result.get("status") != "dismissed":
+            return STALE_BUTTON_TEXT, ""
+        description = result["dismissed"][0]["description"]
+        return "Done ✅", f"✅ Marked done: {description}"
+
+    if parts[0] == "rs" and len(parts) == 3:
+        minutes = _int_or_none(parts[2])
+        result = snooze_reminder(user_id, parts[1], minutes)
+        if result.get("status") != "snoozed":
+            return STALE_BUTTON_TEXT, ""
+        description = result["snoozed"][0]["description"]
+        label = f"{result['minutes']} min"
+        return f"Snoozed {label} \U0001F4A4", f"\U0001F4A4 Snoozed {label}: {description}"
+
+    logger.info("Unrecognized callback data from %s", user_id)
+    return STALE_BUTTON_TEXT, ""
+
+
+def _int_or_none(value):
+    """Parse a callback-data number; None lets the snooze default apply."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_authentic(event):

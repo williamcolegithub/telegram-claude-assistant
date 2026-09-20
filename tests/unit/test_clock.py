@@ -11,10 +11,15 @@ from utils.clock import (
     next_daily_fire,
     next_fire_after_send,
     next_interval_fire,
+    next_nag_fire,
     parse_eastern,
     parse_time_of_day,
     reminder_fire_time,
     reminder_is_briefing,
+    reminder_nag_count,
+    reminder_nag_interval_minutes,
+    reminder_nag_max,
+    reminder_nags,
     reminder_schedule_kind,
 )
 
@@ -225,3 +230,41 @@ def test_schedule_kind_inference():
 
 def test_next_fire_after_send_for_a_one_off_is_none():
     assert next_fire_after_send({"schedule_kind": "once"}, _utc(2026, 9, 19), None) is None
+
+
+# --- nag settings ---
+
+def test_reminder_nags_only_for_once_and_daily():
+    assert reminder_nags({"nag": "true", "schedule_kind": "once"})
+    assert reminder_nags({"nag": "true", "schedule_kind": "daily"})
+    # Interval reminders already repeat, so the flag means nothing there.
+    assert not reminder_nags({"nag": "true", "schedule_kind": "interval"})
+    assert not reminder_nags({"schedule_kind": "once"})
+    assert not reminder_nags({"nag": "false", "schedule_kind": "once"})
+
+
+def test_nag_settings_fall_back_to_the_defaults():
+    plain = {"nag": "true", "schedule_kind": "once"}
+    assert reminder_nag_interval_minutes(plain) == 5
+    assert reminder_nag_max(plain) == 12
+    assert reminder_nag_count(plain) == 0
+
+
+def test_nag_settings_read_stored_values_including_decimals():
+    stored = {"nag_interval_minutes": Decimal("2"), "nag_max": Decimal("4"), "nag_count": Decimal("3")}
+    assert reminder_nag_interval_minutes(stored) == 2
+    assert reminder_nag_max(stored) == 4
+    assert reminder_nag_count(stored) == 3
+
+
+def test_unusable_nag_settings_fall_back_rather_than_raise():
+    junk = {"nag_interval_minutes": "soon", "nag_max": 0, "nag_count": "many"}
+    assert reminder_nag_interval_minutes(junk) == 5
+    assert reminder_nag_max(junk) == 12
+    assert reminder_nag_count(junk) == 0
+
+
+def test_next_nag_fire_is_one_interval_later_even_in_quiet_hours():
+    night = datetime(2026, 9, 19, 3, 0, tzinfo=EASTERN).astimezone(timezone.utc)
+    reminder = {"nag_interval_minutes": 5}
+    assert next_nag_fire(reminder, night) == night + timedelta(minutes=5)

@@ -46,9 +46,12 @@ echo "Webhook URL: $WEBHOOK_URL"
 echo ""
 echo "Registering webhook with Telegram..."
 
+# allowed_updates must name callback_query, or Telegram never delivers the
+# Done and Snooze button presses on reminders.
 RESPONSE=$(curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   -d "url=${WEBHOOK_URL}" \
-  -d "secret_token=${WEBHOOK_SECRET}")
+  -d "secret_token=${WEBHOOK_SECRET}" \
+  -d 'allowed_updates=["message","callback_query"]')
 
 echo "Telegram response: $RESPONSE"
 

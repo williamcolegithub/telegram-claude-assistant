@@ -66,6 +66,7 @@ def dynamodb_tables():
 
 
 USER_ID = "tg:123456"
+OTHER_USER_ID = "tg:999999"
 
 
 # --- save_list ---
@@ -533,6 +534,8 @@ def test_list_reminders(dynamodb_tables):
         "description": "Drink water",
         "schedule": "daily at 09:00",
         "next_fire_local": "Sunday 2026-09-20 09:00 AM US Eastern",
+        "nag": "",
+        "awaiting_dismissal": False,
     }
 
 
@@ -616,3 +619,303 @@ def test_tool_error_returns_error_dict(dynamodb_tables):
     # save_list with missing required field
     result = execute_tool("save_list", {"name": "test"}, USER_ID)
     assert "error" in result
+
+
+# --- create_reminder: nag ---
+
+def test_create_reminder_nag_defaults(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "Take meds", "daily_at": "08:00", "nag": True},
+        USER_ID,
+    )
+    assert result["status"] == "created"
+    assert result["nag"] == "every 5 minutes until dismissed, up to 12 follow-ups"
+
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+    assert item["nag"] == "true"
+    assert item["nag_interval_minutes"] == 5
+    assert item["nag_max"] == 12
+    assert item["nag_count"] == 0
+    assert item["awaiting_dismissal"] == "false"
+
+
+def test_create_reminder_nag_custom_settings(dynamodb_tables):
+    future = (now_eastern() + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M")
+    result = execute_tool(
+        "create_reminder",
+        {
+            "description": "Move the car",
+            "remind_at": future,
+            "nag": True,
+            "nag_interval_minutes": 2,
+            "nag_max": 4,
+        },
+        USER_ID,
+    )
+    assert result["nag"] == "every 2 minutes until dismissed, up to 4 follow-ups"
+    item = get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+    assert item["nag_interval_minutes"] == 2
+    assert item["nag_max"] == 4
+
+
+def test_create_reminder_without_nag_has_no_nag_summary(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder", {"description": "Vitamins", "daily_at": "08:00"}, USER_ID
+    )
+    assert result["nag"] == ""
+    assert "nag" not in get_user_data(USER_ID, f"reminder#{result['reminder_id']}")
+
+
+def test_create_reminder_rejects_nag_with_interval_hours(dynamodb_tables):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "Drink water", "interval_hours": 2, "nag": True},
+        USER_ID,
+    )
+    assert "error" in result
+    assert "interval_hours" in result["error"]
+
+
+@pytest.mark.parametrize("minutes", [0, 121, "soon"])
+def test_create_reminder_rejects_nag_interval_out_of_range(dynamodb_tables, minutes):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "Meds", "daily_at": "08:00", "nag": True,
+         "nag_interval_minutes": minutes},
+        USER_ID,
+    )
+    assert "error" in result
+
+
+@pytest.mark.parametrize("maximum", [0, 31])
+def test_create_reminder_rejects_nag_max_out_of_range(dynamodb_tables, maximum):
+    result = execute_tool(
+        "create_reminder",
+        {"description": "Meds", "daily_at": "08:00", "nag": True, "nag_max": maximum},
+        USER_ID,
+    )
+    assert "error" in result
+
+
+def test_list_reminders_shows_the_nag_settings(dynamodb_tables):
+    put_user_data(
+        USER_ID,
+        "reminder#abc12345",
+        active="true",
+        description="Take meds",
+        schedule_kind="once",
+        nag="true",
+        nag_interval_minutes=5,
+        nag_max=12,
+        nag_count=2,
+        awaiting_dismissal="true",
+        next_fire_at="2026-09-20T13:00:00+00:00",
+    )
+    view = execute_tool("list_reminders", {}, USER_ID)["reminders"][0]
+    assert view["nag"] == "every 5 minutes until dismissed, up to 12 follow-ups"
+    assert view["awaiting_dismissal"] is True
+
+
+# --- dismiss_reminder ---
+
+def _nagging(data_type="reminder#abc12345", user_id=None, **attrs):
+    """Store a reminder mid-nag-cycle and return its id."""
+    fields = {
+        "active": "true",
+        "description": "Take meds",
+        "schedule_kind": "once",
+        "nag": "true",
+        "nag_count": 2,
+        "awaiting_dismissal": "true",
+    }
+    fields.update(attrs)
+    put_user_data(user_id or USER_ID, data_type, **fields)
+    return data_type.split("#", 1)[1]
+
+
+def test_dismiss_one_off_deactivates_it(dynamodb_tables):
+    reminder_id = _nagging()
+
+    result = execute_tool("dismiss_reminder", {"reminder_id": reminder_id}, USER_ID)
+
+    assert result["status"] == "dismissed"
+    assert result["dismissed"] == [{"reminder_id": reminder_id, "description": "Take meds"}]
+    item = get_user_data(USER_ID, "reminder#abc12345")
+    assert item["active"] == "false"
+    assert item["nag_count"] == 0
+    assert item["awaiting_dismissal"] == "false"
+
+
+def test_dismiss_daily_moves_it_to_the_next_occurrence(dynamodb_tables):
+    reminder_id = _nagging(schedule_kind="daily", time_of_day="08:00")
+
+    result = execute_tool("dismiss_reminder", {"reminder_id": reminder_id}, USER_ID)
+
+    assert result["status"] == "dismissed"
+    item = get_user_data(USER_ID, "reminder#abc12345")
+    assert item["active"] == "true"
+    assert parse_utc(item["next_fire_at"]).astimezone(EASTERN).strftime("%H:%M") == "08:00"
+    assert parse_utc(item["next_fire_at"]) > now_eastern()
+    assert item["awaiting_dismissal"] == "false"
+
+
+def test_dismiss_without_an_id_dismisses_what_is_awaiting(dynamodb_tables):
+    _nagging()
+    put_user_data(USER_ID, "reminder#quiet", active="true", description="Not nagging")
+
+    result = execute_tool("dismiss_reminder", {}, USER_ID)
+
+    assert result["count"] == 1
+    assert result["dismissed"][0]["reminder_id"] == "abc12345"
+    # The reminder that was not waiting is untouched.
+    assert get_user_data(USER_ID, "reminder#quiet")["active"] == "true"
+
+
+def test_dismiss_without_an_id_dismisses_several_awaiting(dynamodb_tables):
+    _nagging(data_type="reminder#aaa")
+    _nagging(data_type="reminder#bbb", description="Call mum")
+
+    result = execute_tool("dismiss_reminder", {}, USER_ID)
+
+    assert result["count"] == 2
+    assert {d["reminder_id"] for d in result["dismissed"]} == {"aaa", "bbb"}
+
+
+def test_dismiss_with_nothing_awaiting_is_a_friendly_no_op(dynamodb_tables):
+    result = execute_tool("dismiss_reminder", {}, USER_ID)
+    assert "error" not in result
+    assert result["status"] == "nothing_awaiting"
+    assert result["count"] == 0
+
+
+def test_dismiss_a_reminder_that_is_not_awaiting_changes_nothing(dynamodb_tables):
+    put_user_data(USER_ID, "reminder#abc12345", active="true", description="Vitamins")
+
+    result = execute_tool("dismiss_reminder", {"reminder_id": "abc12345"}, USER_ID)
+
+    assert "error" not in result
+    assert result["status"] == "not_awaiting"
+    assert get_user_data(USER_ID, "reminder#abc12345")["active"] == "true"
+
+
+def test_dismiss_unknown_id_is_an_error(dynamodb_tables):
+    result = execute_tool("dismiss_reminder", {"reminder_id": "nope"}, USER_ID)
+    assert "error" in result
+
+
+def test_dismiss_never_touches_another_users_reminder(dynamodb_tables):
+    _nagging(user_id=OTHER_USER_ID)
+
+    result = execute_tool("dismiss_reminder", {"reminder_id": "abc12345"}, USER_ID)
+
+    assert "error" in result
+    assert get_user_data(OTHER_USER_ID, "reminder#abc12345")["active"] == "true"
+
+
+# --- snooze_reminder ---
+
+def test_snooze_pushes_the_reminder_out(dynamodb_tables):
+    reminder_id = _nagging()
+
+    result = execute_tool(
+        "snooze_reminder", {"reminder_id": reminder_id, "minutes": 15}, USER_ID
+    )
+
+    assert result["status"] == "snoozed"
+    assert result["minutes"] == 15
+    item = get_user_data(USER_ID, "reminder#abc12345")
+    assert item["active"] == "true"
+    delay = parse_utc(item["next_fire_at"]) - now_eastern()
+    assert timedelta(minutes=14) < delay <= timedelta(minutes=15)
+    # The nag cycle is left exactly where it was.
+    assert item["nag_count"] == 2
+    assert item["awaiting_dismissal"] == "true"
+
+
+def test_snooze_defaults_to_ten_minutes(dynamodb_tables):
+    reminder_id = _nagging()
+    result = execute_tool("snooze_reminder", {"reminder_id": reminder_id}, USER_ID)
+    assert result["minutes"] == 10
+
+
+def test_snooze_rearms_a_one_off_that_already_fired(dynamodb_tables):
+    put_user_data(
+        USER_ID,
+        "reminder#abc12345",
+        active="false",
+        description="Call client",
+        schedule_kind="once",
+        next_fire_at="2026-01-01T00:00:00+00:00",
+    )
+
+    result = execute_tool("snooze_reminder", {"reminder_id": "abc12345"}, USER_ID)
+
+    assert result["status"] == "snoozed"
+    item = get_user_data(USER_ID, "reminder#abc12345")
+    assert item["active"] == "true"
+    assert parse_utc(item["next_fire_at"]) > now_eastern()
+
+
+def test_snooze_works_on_a_plain_daily_reminder(dynamodb_tables):
+    put_user_data(
+        USER_ID,
+        "reminder#abc12345",
+        active="true",
+        description="Vitamins",
+        schedule_kind="daily",
+        time_of_day="08:00",
+    )
+
+    result = execute_tool("snooze_reminder", {"reminder_id": "abc12345"}, USER_ID)
+
+    assert result["status"] == "snoozed"
+    item = get_user_data(USER_ID, "reminder#abc12345")
+    # The schedule attributes stay, so the send after the snooze goes back to daily.
+    assert item["time_of_day"] == "08:00"
+    assert parse_utc(item["next_fire_at"]) > now_eastern()
+
+
+def test_snooze_without_an_id_snoozes_what_is_awaiting(dynamodb_tables):
+    _nagging()
+    result = execute_tool("snooze_reminder", {}, USER_ID)
+    assert result["count"] == 1
+    assert result["snoozed"][0]["reminder_id"] == "abc12345"
+
+
+def test_snooze_without_an_id_and_nothing_awaiting_asks_which_one(dynamodb_tables):
+    result = execute_tool("snooze_reminder", {}, USER_ID)
+    assert "error" in result
+    assert "which reminder" in result["error"].lower()
+
+
+@pytest.mark.parametrize("minutes", [0, 721, "later"])
+def test_snooze_rejects_minutes_out_of_range(dynamodb_tables, minutes):
+    reminder_id = _nagging()
+    result = execute_tool(
+        "snooze_reminder", {"reminder_id": reminder_id, "minutes": minutes}, USER_ID
+    )
+    assert "error" in result
+
+
+def test_snooze_never_touches_another_users_reminder(dynamodb_tables):
+    _nagging(user_id=OTHER_USER_ID)
+
+    result = execute_tool("snooze_reminder", {"reminder_id": "abc12345"}, USER_ID)
+
+    assert "error" in result
+    assert "next_fire_at" not in get_user_data(OTHER_USER_ID, "reminder#abc12345")
+
+
+# --- pending_dismissal_reminders ---
+
+def test_pending_dismissal_reminders_lists_only_what_is_awaiting(dynamodb_tables):
+    from tools.tool_executor import pending_dismissal_reminders
+
+    _nagging()
+    put_user_data(USER_ID, "reminder#quiet", active="true", description="Not nagging")
+
+    pending = pending_dismissal_reminders(USER_ID)
+
+    assert [p["reminder_id"] for p in pending] == ["abc12345"]
+    assert pending[0]["description"] == "Take meds"

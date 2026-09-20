@@ -15,6 +15,12 @@ from services.dynamo_client import (
 )
 from utils.clock import (
     DAYS_OF_WEEK,
+    NAG_INTERVAL_MINUTES,
+    NAG_MAX_FOLLOW_UPS,
+    NAG_MAX_FOLLOW_UPS_LIMIT,
+    NAG_MAX_INTERVAL_MINUTES,
+    NAG_MIN_FOLLOW_UPS,
+    NAG_MIN_INTERVAL_MINUTES,
     apply_quiet_hours,
     format_eastern,
     next_daily_fire,
@@ -23,6 +29,9 @@ from utils.clock import (
     parse_eastern,
     parse_time_of_day,
     reminder_fire_time,
+    reminder_nag_interval_minutes,
+    reminder_nag_max,
+    reminder_nags,
     reminder_schedule_kind,
     today_eastern_str,
 )
@@ -64,6 +73,8 @@ def execute_tool(tool_name, tool_input, user_id):
             "create_reminder": _create_reminder,
             "list_reminders": _list_reminders,
             "delete_reminder": _delete_reminder,
+            "dismiss_reminder": _dismiss_reminder,
+            "snooze_reminder": _snooze_reminder,
         }
 
         handler = handlers.get(tool_name)
@@ -448,6 +459,16 @@ def _schedule_summary(item):
     return f"every {_to_serializable(hours)} hours"
 
 
+def _nag_summary(item):
+    """A short description of the nag cycle, or "" when the reminder does not nag."""
+    if not reminder_nags(item):
+        return ""
+    return (
+        f"every {reminder_nag_interval_minutes(item)} minutes until dismissed, "
+        f"up to {reminder_nag_max(item)} follow-ups"
+    )
+
+
 def _reminder_view(item):
     """The shared shape returned by list_reminders and get_overview."""
     fire_at = reminder_fire_time(item, now_utc())
@@ -456,6 +477,8 @@ def _reminder_view(item):
         "description": item.get("description", ""),
         "schedule": _schedule_summary(item),
         "next_fire_local": format_eastern(fire_at) if fire_at else "",
+        "nag": _nag_summary(item),
+        "awaiting_dismissal": item.get("awaiting_dismissal") == "true",
     }
 
 
@@ -482,12 +505,24 @@ def _create_reminder(tool_input, user_id):
                      "(every day at a local time), or interval_hours (every N hours)."
         }
 
+    nag = bool(tool_input.get("nag"))
+    if nag and interval_hours is not None:
+        return {
+            "error": "nag cannot be combined with interval_hours — an every-N-hours "
+                     "reminder already repeats. Use remind_at or daily_at instead."
+        }
+
+    nag_settings = _nag_settings(tool_input) if nag else {}
+    if "error" in nag_settings:
+        return nag_settings
+
     now = now_utc()
     attrs = {
         "active": "true",
         "description": description,
         "briefing": "true" if tool_input.get("briefing") else "false",
         "attempts": 0,
+        **nag_settings,
     }
 
     if remind_at:
@@ -545,7 +580,54 @@ def _create_reminder(tool_input, user_id):
         "schedule_kind": attrs["schedule_kind"],
         "next_fire_at": attrs["next_fire_at"],
         "next_fire_local": format_eastern(fire_at),
+        "nag": _nag_summary(attrs),
     }
+
+
+def _nag_settings(tool_input):
+    """Validate the nag inputs and return the attributes to store, or an error dict."""
+    interval = _bounded_int(
+        tool_input.get("nag_interval_minutes"),
+        NAG_INTERVAL_MINUTES,
+        NAG_MIN_INTERVAL_MINUTES,
+        NAG_MAX_INTERVAL_MINUTES,
+    )
+    if interval is None:
+        return {
+            "error": f"nag_interval_minutes must be a whole number from "
+                     f"{NAG_MIN_INTERVAL_MINUTES} to {NAG_MAX_INTERVAL_MINUTES}."
+        }
+
+    maximum = _bounded_int(
+        tool_input.get("nag_max"),
+        NAG_MAX_FOLLOW_UPS,
+        NAG_MIN_FOLLOW_UPS,
+        NAG_MAX_FOLLOW_UPS_LIMIT,
+    )
+    if maximum is None:
+        return {
+            "error": f"nag_max must be a whole number from {NAG_MIN_FOLLOW_UPS} "
+                     f"to {NAG_MAX_FOLLOW_UPS_LIMIT}."
+        }
+
+    return {
+        "nag": "true",
+        "nag_interval_minutes": interval,
+        "nag_max": maximum,
+        "nag_count": 0,
+        "awaiting_dismissal": "false",
+    }
+
+
+def _bounded_int(value, default, low, high):
+    """Parse an optional whole number inside [low, high]. None means out of range."""
+    if value is None:
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if low <= number <= high else None
 
 
 def _list_reminders(tool_input, user_id):
@@ -596,3 +678,157 @@ def _delete_reminder(tool_input, user_id):
         "data_type": item["data_type"],
         "description": item.get("description", ""),
     }
+
+
+# ---------------------------------------------------------------------------
+# Dismiss and snooze — shared by the tools and by the Telegram buttons
+# ---------------------------------------------------------------------------
+
+DEFAULT_SNOOZE_MINUTES = 10
+MIN_SNOOZE_MINUTES = 1
+MAX_SNOOZE_MINUTES = 720
+
+
+def _reminder_row(user_id, reminder_id):
+    """Load one reminder by the caller's own user_id plus reminder#<id>.
+
+    Never by identifier alone — a reminder id must not reach another user's row.
+    """
+    return get_user_data(user_id, f"reminder#{reminder_id}")
+
+
+def _awaiting_rows(user_id):
+    """Every active reminder of this user that is waiting to be dismissed."""
+    return [
+        item
+        for item in _active_reminders(user_id)
+        if item.get("awaiting_dismissal") == "true"
+    ]
+
+
+def _end_nag_cycle(user_id, item):
+    """Stop one reminder's nag cycle and put its schedule back to normal."""
+    data_type = item["data_type"]
+    attrs = {"nag_count": 0, "awaiting_dismissal": "false"}
+
+    kind = reminder_schedule_kind(item)
+    if kind == "once":
+        attrs["active"] = "false"
+    elif kind == "daily":
+        next_fire = next_daily_fire(
+            item.get("time_of_day", ""), item.get("days_of_week"), now_utc()
+        )
+        if next_fire:
+            attrs["active"] = "true"
+            attrs["next_fire_at"] = next_fire.isoformat()
+
+    update_user_data(user_id, data_type, **attrs)
+    return {
+        "reminder_id": _reminder_id(data_type),
+        "description": item.get("description", ""),
+    }
+
+
+def dismiss_reminder(user_id, reminder_id=None):
+    """Acknowledge a reminder: stop its nag cycle and reschedule or deactivate it.
+
+    With no reminder_id this dismisses every reminder awaiting dismissal, which
+    is normally the one that just fired. Dismissing something that is not
+    awaiting dismissal is a no-op, not an error.
+    """
+    if reminder_id:
+        item = _reminder_row(user_id, reminder_id)
+        if not item:
+            return {"error": f"No reminder with id '{reminder_id}'."}
+        if item.get("awaiting_dismissal") != "true":
+            return {
+                "status": "not_awaiting",
+                "reminder_id": reminder_id,
+                "description": item.get("description", ""),
+                "message": "That reminder wasn't waiting to be dismissed, so nothing changed.",
+            }
+        rows = [item]
+    else:
+        rows = _awaiting_rows(user_id)
+        if not rows:
+            return {
+                "status": "nothing_awaiting",
+                "dismissed": [],
+                "count": 0,
+                "message": "Nothing is waiting to be dismissed right now.",
+            }
+
+    dismissed = [_end_nag_cycle(user_id, item) for item in rows]
+    return {"status": "dismissed", "dismissed": dismissed, "count": len(dismissed)}
+
+
+def snooze_reminder(user_id, reminder_id=None, minutes=None):
+    """Push a reminder out by N minutes, leaving any nag cycle where it is.
+
+    Works on a plain one-off that already fired and deactivated: it re-arms it
+    for one more send. With no reminder_id it snoozes whatever is awaiting
+    dismissal.
+    """
+    delay = _bounded_int(
+        minutes, DEFAULT_SNOOZE_MINUTES, MIN_SNOOZE_MINUTES, MAX_SNOOZE_MINUTES
+    )
+    if delay is None:
+        return {
+            "error": f"minutes must be a whole number from {MIN_SNOOZE_MINUTES} "
+                     f"to {MAX_SNOOZE_MINUTES}."
+        }
+
+    if reminder_id:
+        item = _reminder_row(user_id, reminder_id)
+        if not item:
+            return {"error": f"No reminder with id '{reminder_id}'."}
+        rows = [item]
+    else:
+        rows = _awaiting_rows(user_id)
+        if not rows:
+            return {
+                "error": "Nothing is waiting to be dismissed. Ask the user which "
+                         "reminder to snooze, then call again with its reminder_id."
+            }
+
+    next_fire = now_utc() + timedelta(minutes=delay)
+    snoozed = []
+    for item in rows:
+        update_user_data(
+            user_id,
+            item["data_type"],
+            active="true",
+            next_fire_at=next_fire.isoformat(),
+        )
+        snoozed.append({
+            "reminder_id": _reminder_id(item["data_type"]),
+            "description": item.get("description", ""),
+            "next_fire_local": format_eastern(next_fire),
+        })
+
+    return {
+        "status": "snoozed",
+        "minutes": delay,
+        "snoozed": snoozed,
+        "count": len(snoozed),
+    }
+
+
+def pending_dismissal_reminders(user_id):
+    """Views of the reminders this user still has to acknowledge.
+
+    One table query, for the inbound handlers to put in the system prompt.
+    """
+    return [_reminder_view(item) for item in _awaiting_rows(user_id)]
+
+
+def _dismiss_reminder(tool_input, user_id):
+    return dismiss_reminder(user_id, (tool_input.get("reminder_id") or "").strip())
+
+
+def _snooze_reminder(tool_input, user_id):
+    return snooze_reminder(
+        user_id,
+        (tool_input.get("reminder_id") or "").strip(),
+        tool_input.get("minutes"),
+    )

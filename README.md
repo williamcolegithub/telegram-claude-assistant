@@ -14,11 +14,26 @@ passed. There are three kinds: one-off (`remind_at`), daily at a local time
 times are US Eastern. Every-N-hours reminders stay quiet from 22:00 to 07:00
 Eastern. A reminder that fails to send three times is parked with `status="failed"`.
 
+### Nag until dismissed
+
+A one-off or daily reminder can be set to `nag`. It then comes back every
+`nag_interval_minutes` (default 5) until the user dismisses it. `nag_max` (default
+12) caps the follow-ups, so a forgotten reminder cannot run all night. The first
+send is written by Claude; the follow-ups use fixed text and cost nothing. Quiet
+hours do not apply — the user picked the time. Dismissing a one-off deactivates it;
+dismissing a daily one moves it to its next day. Snoozing pushes any reminder out by
+N minutes. Every-N-hours reminders already repeat, so they cannot nag.
+
 ## Telegram security
 
 The inbound function rejects any request that lacks the secret header Telegram sends
-(`X-Telegram-Bot-Api-Secret-Token`). It answers only the chats on the allow list.
-The deploy script sets both up.
+(`X-Telegram-Bot-Api-Secret-Token`). It answers only the chats on the allow list,
+button presses included. The deploy script sets both up.
+
+Reminders arrive with buttons. A nagging reminder gets Done and Snooze; an ordinary
+one-off or daily reminder gets Snooze. Pressing one is handled directly, with no
+model call. The webhook must be registered with `allowed_updates` naming
+`callback_query`, which `scripts/setup_telegram_webhook.sh` does.
 
 ## Layout
 

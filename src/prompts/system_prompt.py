@@ -90,7 +90,8 @@ Notes (freeform knowledge):
 
 Profile & reminders:
 - update_profile: Save the user's name, preferences, or goals when they share them.
-- create_reminder: Exactly one schedule — remind_at (one-off at a date and time), daily_at (every day at a local time, optionally days_of_week), or interval_hours (every N hours). Confirm by repeating the next_fire_local time it returns. list_reminders: See active reminders with their ids and next fire times. delete_reminder: Remove one, by reminder_id where possible.
+- create_reminder: Exactly one schedule — remind_at (one-off at a date and time), daily_at (every day at a local time, optionally days_of_week), or interval_hours (every N hours). Confirm by repeating the next_fire_local time it returns. Set nag when the user wants chasing until they confirm ("keep reminding me", "until I dismiss it"); it works with remind_at and daily_at only, and the result's nag summary tells them what will happen. list_reminders: See active reminders with their ids, next fire times, and nag settings. delete_reminder: Remove one, by reminder_id where possible.
+- dismiss_reminder: The user acknowledged a reminder that was chasing them ("done", "got it"). snooze_reminder: They want more time ("not now", "in 10 minutes"). Both default to whatever is awaiting dismissal, so a reminder_id is optional.
 
 Overview:
 - get_overview: Returns EVERYTHING saved — profile, all lists, all tasks, all notes, active reminders.
@@ -105,8 +106,18 @@ TOOL USAGE RULES (critical):
 """
 
 
-def build_system_prompt(user_profile=None, channel="sms"):
-    """Build the full system prompt, enriched with user profile data and tool descriptions."""
+PENDING_REMINDERS_INSTRUCTION = (
+    "If the user's message acknowledges one of these (done, did it, got it, ok, "
+    "stop), call dismiss_reminder before replying. If they ask for more time, "
+    "call snooze_reminder."
+)
+
+
+def build_system_prompt(user_profile=None, channel="sms", pending_reminders=None):
+    """Build the full system prompt, enriched with user profile data and tool descriptions.
+
+    pending_reminders is a list of reminder views the user has not dismissed yet.
+    """
     from utils.clock import now_eastern
 
     prompt = CORE_SYSTEM_PROMPT_TELEGRAM if channel == "telegram" else CORE_SYSTEM_PROMPT_SMS
@@ -131,6 +142,18 @@ def build_system_prompt(user_profile=None, channel="sms"):
 
         if parts:
             prompt += "\nUSER CONTEXT:\n" + "\n".join(parts)
+
+    if pending_reminders:
+        lines = [
+            f"- {item.get('description', '')} (reminder_id: {item.get('reminder_id', '')})"
+            for item in pending_reminders
+        ]
+        prompt += (
+            "\n\nREMINDERS AWAITING DISMISSAL:\n"
+            + "\n".join(lines)
+            + "\n"
+            + PENDING_REMINDERS_INSTRUCTION
+        )
 
     return prompt
 

@@ -79,3 +79,35 @@ def test_reminder_prompt_carries_the_current_time():
         prompt = build_reminder_prompt({"description": "Stretch"}, channel=channel)
         assert "CURRENT DATE/TIME (US Eastern)" in prompt
         assert "Match any greeting to this time of day" in prompt
+
+
+# --- reminders awaiting dismissal ---
+
+PENDING = [{"reminder_id": "abc12345", "description": "Take meds", "nag": "every 5 minutes"}]
+
+
+def test_pending_block_is_absent_without_pending_reminders():
+    for pending in (None, []):
+        prompt = build_system_prompt(pending_reminders=pending)
+        assert "REMINDERS AWAITING DISMISSAL" not in prompt
+
+
+def test_pending_block_lists_each_reminder_and_the_instruction():
+    prompt = build_system_prompt(pending_reminders=PENDING)
+
+    assert "REMINDERS AWAITING DISMISSAL:" in prompt
+    assert "- Take meds (reminder_id: abc12345)" in prompt
+    assert "call dismiss_reminder before replying" in prompt
+    assert "call snooze_reminder" in prompt
+
+
+def test_pending_block_does_not_disturb_the_rest_of_the_prompt():
+    prompt = build_system_prompt(pending_reminders=PENDING, channel="telegram")
+    assert "You CAN message the user on your own" in prompt
+    assert "TOOLS:" in prompt
+
+
+def test_tools_description_covers_dismiss_and_snooze():
+    assert "dismiss_reminder" in TOOLS_DESCRIPTION
+    assert "snooze_reminder" in TOOLS_DESCRIPTION
+    assert "until I dismiss it" in TOOLS_DESCRIPTION
