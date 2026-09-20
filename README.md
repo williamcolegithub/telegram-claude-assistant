@@ -1,11 +1,12 @@
-# sms-assistant
+# telegram-claude-assistant
 
 A personal assistant you talk to on Telegram. It runs serverless on AWS and thinks
 with Claude through Amazon Bedrock. It remembers your lists, tasks and notes, and it
 messages you first when a reminder is due.
 
-The repo, the stack and the tables are named `sms-assistant` because the first
-version answered text messages. The names stayed; Telegram is the channel that works.
+The AWS stack, the tables and the parameter paths are named `sms-assistant` because
+the first version answered text messages. The names stayed; Telegram is the channel
+that works.
 
 ## What it does
 
