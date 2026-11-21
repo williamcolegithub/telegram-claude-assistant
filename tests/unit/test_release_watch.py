@@ -1,0 +1,255 @@
+import os
+from unittest.mock import MagicMock, patch
+
+from handlers.release_watch import (
+    _key,
+    build_message,
+    lambda_handler,
+    parse_sitemap,
+)
+
+MODULE = "handlers.release_watch"
+SITEMAP_URL = "https://shop.example.com/sitemap.xml"
+
+
+def _url(loc, image_title=None):
+    image = (
+        f"<image:image><image:loc>https://img.example.com/a.png</image:loc>"
+        f"<image:title>{image_title}</image:title></image:image>"
+        if image_title
+        else ""
+    )
+    return f"<url><loc>{loc}</loc><lastmod>2026-01-01</lastmod>{image}</url>"
+
+
+def _sitemap(*urls):
+    return '<?xml version="1.0"?><urlset>' + "".join(urls) + "</urlset>"
+
+
+OLD_TEE = _url("https://shop.example.com/spring/p/old-tee", "Spring - Old Tee - old 1.png")
+NEW_HAT = _url("https://shop.example.com/fall/p/new-hat", "Fall - New Hat - hat 1.png")
+NEW_SOCKS = _url("https://shop.example.com/fall/p/new-socks-x1y2z", "Fall - New Socks - s.png")
+FALL_PAGE = _url("https://shop.example.com/fall")
+
+
+def _settings(sitemaps=SITEMAP_URL, owners="111222333"):
+    return patch.dict(
+        os.environ,
+        {"RELEASE_WATCH_SITEMAPS": sitemaps, "TELEGRAM_ALLOWED_CHAT_IDS": owners},
+        clear=False,
+    )
+
+
+def _response(text):
+    response = MagicMock()
+    response.text = text
+    return response
+
+
+def _seen(*locs):
+    return {"seen": {_key(loc) for loc in locs}}
+
+
+def test_parse_sitemap_reads_urls_and_product_titles():
+    pages = parse_sitemap(_sitemap(OLD_TEE, FALL_PAGE))
+
+    assert pages == [
+        ("https://shop.example.com/spring/p/old-tee", "Old Tee"),
+        ("https://shop.example.com/fall", ""),
+    ]
+
+
+def test_parse_sitemap_unescapes_and_keeps_dashes_inside_a_title():
+    pages = parse_sitemap(
+        _sitemap(_url("https://shop.example.com/a/p/b", "A - Tom &amp; Co - Navy - b.png"))
+    )
+
+    assert pages[0][1] == "Tom & Co - Navy"
+
+
+def test_parse_sitemap_handles_titles_without_a_file_name_and_spaces_in_urls():
+    pages = parse_sitemap(
+        _sitemap(
+            _url("https://shop.example.com/a/p/odd deck", "A - Odd Deck"),
+            _url("https://shop.example.com/a/p/c", "A - Sock - White"),
+            _url("https://shop.example.com/a/p/d", "just-a-file.png"),
+        )
+    )
+
+    assert pages == [
+        ("https://shop.example.com/a/p/odd deck", "Odd Deck"),
+        ("https://shop.example.com/a/p/c", "Sock - White"),
+        ("https://shop.example.com/a/p/d", ""),
+    ]
+
+
+def test_build_message_groups_by_section_and_links_it():
+    text = build_message(
+        "shop.example.com",
+        [
+            ("https://shop.example.com/fall/p/new-hat", "New Hat"),
+            ("https://shop.example.com/fall/p/new-hat-blue", "New Hat"),
+            ("https://shop.example.com/fall/p/plain-slug", ""),
+            ("https://shop.example.com/fall", ""),
+        ],
+    )
+
+    assert text.splitlines()[0] == "New on shop.example.com: 3 items"
+    assert "fall (3)" in text
+    assert text.count("- New Hat") == 1
+    assert "- plain slug" in text
+    assert "https://shop.example.com/fall" in text
+    assert "New pages:" in text
+
+
+def test_build_message_caps_a_long_list():
+    pages = [(f"https://shop.example.com/fall/p/item-{n}", f"Item {n}") for n in range(30)]
+
+    text = build_message("shop.example.com", pages)
+
+    assert "fall (30)" in text
+    assert "and 22 more" in text
+    assert "- Item 8" not in text
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data", return_value=None)
+@patch(f"{MODULE}.requests.get")
+def test_first_run_records_pages_and_sends_nothing(mock_get, _state, mock_put, mock_send):
+    mock_get.return_value = _response(_sitemap(OLD_TEE, NEW_HAT))
+
+    with _settings():
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SITEMAP_URL: "seeded"}
+    mock_send.assert_not_called()
+    state_id, state_type = mock_put.call_args[0]
+    assert (state_id, state_type) == ("watch#shop.example.com", "sitemap_seen")
+    assert len(mock_put.call_args[1]["seen"]) == 2
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_new_products_are_texted_and_remembered(mock_get, mock_state, mock_put, mock_send):
+    mock_get.return_value = _response(_sitemap(OLD_TEE, NEW_HAT, NEW_SOCKS))
+    mock_state.return_value = _seen("https://shop.example.com/spring/p/old-tee")
+
+    with _settings():
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SITEMAP_URL: "notified 2"}
+    chat_id, text = mock_send.call_args[0]
+    assert chat_id == "111222333"
+    assert "- New Hat" in text and "- New Socks" in text
+    assert "Old Tee" not in text
+    assert len(mock_put.call_args[1]["seen"]) == 3
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_nothing_new_sends_nothing(mock_get, mock_state, mock_put, mock_send):
+    mock_get.return_value = _response(_sitemap(OLD_TEE))
+    mock_state.return_value = _seen("https://shop.example.com/spring/p/old-tee")
+
+    with _settings():
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SITEMAP_URL: "no change"}
+    mock_send.assert_not_called()
+    mock_put.assert_not_called()
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_a_page_that_left_and_came_back_is_not_texted_again(
+    mock_get, mock_state, mock_put, mock_send
+):
+    mock_get.return_value = _response(_sitemap(NEW_HAT))
+    mock_state.return_value = _seen(
+        "https://shop.example.com/spring/p/old-tee",
+        "https://shop.example.com/fall/p/new-hat",
+    )
+
+    with _settings():
+        lambda_handler({}, None)
+
+    mock_send.assert_not_called()
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_removed_pages_stay_remembered_after_a_text(mock_get, mock_state, mock_put, mock_send):
+    mock_get.return_value = _response(_sitemap(NEW_HAT))
+    mock_state.return_value = _seen("https://shop.example.com/spring/p/old-tee")
+
+    with _settings():
+        lambda_handler({}, None)
+
+    saved = mock_put.call_args[1]["seen"]
+    assert _key("https://shop.example.com/spring/p/old-tee") in saved
+    assert _key("https://shop.example.com/fall/p/new-hat") in saved
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_empty_sitemap_leaves_state_alone(mock_get, mock_state, mock_put, mock_send):
+    mock_get.return_value = _response("<html>temporarily unavailable</html>")
+
+    with _settings():
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SITEMAP_URL: "empty"}
+    mock_state.assert_not_called()
+    mock_put.assert_not_called()
+    mock_send.assert_not_called()
+
+
+@patch(f"{MODULE}.send_telegram_message", side_effect=RuntimeError("telegram down"))
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_failed_send_is_retried_next_run(mock_get, mock_state, mock_put, _send):
+    mock_get.return_value = _response(_sitemap(OLD_TEE, NEW_HAT))
+    mock_state.return_value = _seen("https://shop.example.com/spring/p/old-tee")
+
+    with _settings():
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SITEMAP_URL: "send failed"}
+    mock_put.assert_not_called()
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data", return_value=None)
+@patch(f"{MODULE}.requests.get")
+def test_one_site_failing_does_not_stop_the_next(mock_get, _state, mock_put, _send):
+    mock_get.side_effect = [RuntimeError("timeout"), _response(_sitemap(OLD_TEE))]
+
+    with _settings(sitemaps="https://down.example.com/sitemap.xml, " + SITEMAP_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {
+        "https://down.example.com/sitemap.xml": "error",
+        SITEMAP_URL: "seeded",
+    }
+
+
+@patch(f"{MODULE}.requests.get")
+def test_no_sites_configured_does_nothing(mock_get):
+    with _settings(sitemaps=""):
+        result = lambda_handler({}, None)
+
+    assert result == {"statusCode": 200, "results": {}}
+    mock_get.assert_not_called()

@@ -134,6 +134,12 @@ you. Amazon publishes a "Registration Status Change" event; the function turns e
 one into a Telegram message to the chats on your allow list, with the reviewer's
 reasons when a registration is denied.
 
+A fifth function texts you when a store adds new products. Set
+`RELEASE_WATCH_SITEMAPS` in `.deploy.env` to one or more sitemap URLs, separated by
+commas. Every ten minutes the function reads each sitemap and messages your allow
+list with any page that was not there before, grouped by store section. The first
+run only records what is already listed.
+
 ### The scripts
 
 - `scripts/setup_dev.sh` — create `.venv` and install `requirements-dev.txt`.

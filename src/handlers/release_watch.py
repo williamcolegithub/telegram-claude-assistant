@@ -1,0 +1,194 @@
+import hashlib
+import html
+import logging
+import os
+import re
+from urllib.parse import urlparse
+
+import requests
+
+from services.dynamo_client import get_user_data, put_user_data
+from services.telegram_client import send_telegram_message
+from utils.clock import now_utc
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# State lives in the user-data table under one row per watched site.
+STATE_TYPE = "sitemap_seen"
+
+FETCH_TIMEOUT_SECONDS = 20
+USER_AGENT = "release-watch/1.0"
+
+# Keep a big drop readable: a text lists this much and counts the rest.
+MAX_GROUPS = 6
+MAX_TITLES_PER_GROUP = 8
+
+_URL_BLOCK = re.compile(r"<url>(.*?)</url>", re.S)
+_LOC = re.compile(r"<loc>([^<]+)</loc>")
+_IMAGE_FILE = re.compile(r"\.(png|jpe?g|gif|webp|avif|heic|tiff?)$", re.I)
+_IMAGE_TITLE = re.compile(r"<image:title>(.*?)</image:title>", re.S)
+
+
+def lambda_handler(event, context):
+    """Text the owner when a watched store lists pages it did not list before.
+
+    Runs on a schedule. Each watched site is a sitemap URL. The first run for
+    a site only records what is there; later runs report what was added. One
+    site failing never stops the others.
+    """
+    results = {}
+    for sitemap_url in _sitemap_urls():
+        try:
+            results[sitemap_url] = _check_site(sitemap_url)
+        except Exception:
+            logger.exception("Release watch failed for %s", sitemap_url)
+            results[sitemap_url] = "error"
+
+    return {"statusCode": 200, "results": results}
+
+
+def _sitemap_urls():
+    raw = os.environ.get("RELEASE_WATCH_SITEMAPS", "")
+    return [entry.strip() for entry in raw.split(",") if entry.strip()]
+
+
+def _owner_chat_ids():
+    """The chats on the allow list are the owners; they get the text."""
+    raw = os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+    chat_ids = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    if not chat_ids:
+        logger.warning("TELEGRAM_ALLOWED_CHAT_IDS is empty — nobody to notify")
+    return chat_ids
+
+
+def _check_site(sitemap_url):
+    """Compare one sitemap with what was seen before. Returns a short outcome."""
+    host = urlparse(sitemap_url).netloc
+    state_id = f"watch#{host}"
+
+    response = requests.get(
+        sitemap_url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT_SECONDS
+    )
+    response.raise_for_status()
+    pages = parse_sitemap(response.text)
+
+    # An empty or broken sitemap must never be read as "everything is new later".
+    if not pages:
+        logger.warning("No pages found in %s; leaving state alone", sitemap_url)
+        return "empty"
+
+    current = {_key(url): (url, title) for url, title in pages}
+    state = get_user_data(state_id, STATE_TYPE)
+
+    if state is None:
+        _save(state_id, set(current))
+        logger.info("First run for %s: recorded %d pages", host, len(current))
+        return "seeded"
+
+    seen = set(state.get("seen") or [])
+    new_pages = [page for key, page in current.items() if key not in seen]
+    if not new_pages:
+        return "no change"
+
+    logger.info("%d new pages on %s", len(new_pages), host)
+    message = build_message(host, new_pages)
+
+    sent = 0
+    for chat_id in _owner_chat_ids():
+        try:
+            send_telegram_message(chat_id, message)
+            sent += 1
+        except Exception:
+            logger.exception("Could not send release text to chat_id=%s", chat_id)
+
+    # Only remember the pages once someone was told, so a failed send retries.
+    if sent:
+        _save(state_id, seen | set(current))
+        return f"notified {len(new_pages)}"
+    return "send failed"
+
+
+def _save(state_id, keys):
+    put_user_data(state_id, STATE_TYPE, seen=keys, updated_at=now_utc().isoformat())
+
+
+def _key(url):
+    """A short fingerprint, so a few thousand pages fit in one table row."""
+    return hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+
+
+def parse_sitemap(xml_text):
+    """Return (url, title) for every page in a sitemap. Title may be ""."""
+    pages = []
+    for block in _URL_BLOCK.findall(xml_text or ""):
+        loc = _LOC.search(block)
+        if not loc:
+            continue
+        title = _IMAGE_TITLE.search(block)
+        pages.append(
+            (html.unescape(loc.group(1)).strip(), _product_title(title.group(1) if title else ""))
+        )
+    return pages
+
+
+def _product_title(image_title):
+    """Pull the product name out of a store image title.
+
+    Store sitemaps label images "Collection - Product name - file.png", and
+    sometimes leave the file name off. Anything in another shape gives "",
+    and the caller falls back to the URL.
+    """
+    parts = [part.strip() for part in html.unescape(image_title).split(" - ")]
+    if len(parts) > 2 and _IMAGE_FILE.search(parts[-1]):
+        parts = parts[:-1]
+    if len(parts) < 2:
+        return ""
+    return " - ".join(parts[1:])
+
+
+def _title_from_url(url):
+    slug = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+    return slug.replace("-", " ").strip()
+
+
+def build_message(host, new_pages):
+    """One text for everything new on a site, grouped by store section."""
+    groups = {}
+    other_pages = []
+    for url, title in new_pages:
+        path = urlparse(url).path.strip("/")
+        if "/p/" in f"/{path}/":
+            section = path.split("/", 1)[0]
+            groups.setdefault(section, []).append(title or _title_from_url(url))
+        else:
+            other_pages.append(url)
+
+    product_count = sum(len(titles) for titles in groups.values())
+    if product_count:
+        noun = "item" if product_count == 1 else "items"
+        lines = [f"New on {host}: {product_count} {noun}"]
+    else:
+        lines = [f"New on {host}"]
+
+    shown = sorted(groups.items(), key=lambda pair: -len(pair[1]))
+    for section, titles in shown[:MAX_GROUPS]:
+        lines.append("")
+        lines.append(f"{section} ({len(titles)})")
+        distinct = list(dict.fromkeys(titles))
+        lines.extend(f"- {title}" for title in distinct[:MAX_TITLES_PER_GROUP])
+        if len(distinct) > MAX_TITLES_PER_GROUP:
+            lines.append(f"and {len(distinct) - MAX_TITLES_PER_GROUP} more")
+        lines.append(f"https://{host}/{section}")
+    if len(shown) > MAX_GROUPS:
+        lines.append("")
+        lines.append(f"Plus {len(shown) - MAX_GROUPS} more sections.")
+
+    if other_pages:
+        lines.append("")
+        lines.append("New pages:")
+        lines.extend(other_pages[:MAX_TITLES_PER_GROUP])
+        if len(other_pages) > MAX_TITLES_PER_GROUP:
+            lines.append(f"and {len(other_pages) - MAX_TITLES_PER_GROUP} more")
+
+    return "\n".join(lines)

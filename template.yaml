@@ -20,6 +20,10 @@ Parameters:
     Type: String
     Default: ""
     Description: Comma-separated Telegram chat IDs allowed to talk to the bot (empty allows all)
+  ReleaseWatchSitemaps:
+    Type: String
+    Default: ""
+    Description: Comma-separated store sitemap URLs to watch for new pages (empty watches nothing)
 Globals:
   Function:
     Runtime: python3.12
@@ -232,6 +236,30 @@ Resources:
                 - aws.sms-voice
               detail-type:
                 - Registration Status Change
+
+  # --- New release alerts ---
+  ReleaseWatchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-release-watch-${Environment}
+      Handler: handlers.release_watch.lambda_handler
+      CodeUri: src/
+      Timeout: 60
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+          TELEGRAM_ALLOWED_CHAT_IDS: !Ref AllowedTelegramChatIds
+          RELEASE_WATCH_SITEMAPS: !Ref ReleaseWatchSitemaps
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserDataTable
+      Events:
+        ReleaseWatchSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(10 minutes)
+            Description: "Check watched store sitemaps for new pages"
+            Enabled: true
 
 Outputs:
   InboundSMSTopicArn:

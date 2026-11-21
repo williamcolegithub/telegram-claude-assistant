@@ -25,6 +25,8 @@
 # - AWS_PROFILE, AWS_REGION, STACK_NAME, ENVIRONMENT, BEDROCK_MODEL_ID
 # - ALLOWED_TELEGRAM_CHAT_IDS: comma-separated chats allowed to use the bot.
 #   Required — there is no default.
+# - RELEASE_WATCH_SITEMAPS: comma-separated store sitemap URLs to watch for
+#   new pages. Optional — empty watches nothing.
 # - SKIP_TESTS=1 to deploy without running the unit tests first
 # - SKIP_WEBHOOK=1 to deploy without re-registering the Telegram webhook
 
@@ -97,6 +99,7 @@ PARAMETER_OVERRIDES=(
   "Environment=${ENVIRONMENT}"
   "BedrockModelId=${BEDROCK_MODEL_ID}"
   "AllowedTelegramChatIds=${ALLOWED_TELEGRAM_CHAT_IDS}"
+  "ReleaseWatchSitemaps=${RELEASE_WATCH_SITEMAPS:-}"
   # --- Add extra parameter overrides below this line ---
 )
 
