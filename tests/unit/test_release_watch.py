@@ -83,6 +83,79 @@ def test_parse_sitemap_handles_titles_without_a_file_name_and_spaces_in_urls():
     ]
 
 
+def test_flat_product_pages_use_the_whole_image_title():
+    pages = parse_sitemap(
+        _sitemap(_url("https://flat.example.com/products/gi-white", "A&amp;P x GI - WHITE"))
+    )
+
+    assert pages == [("https://flat.example.com/products/gi-white", "A&P x GI - WHITE")]
+
+
+def test_flat_products_link_the_catalogue_newest_first():
+    text = build_message(
+        "flat.example.com",
+        [
+            ("https://flat.example.com/products/gi-white", "GI WHITE"),
+            ("https://flat.example.com/collections/winter", ""),
+        ],
+    )
+
+    assert text.splitlines()[0] == "New on flat.example.com: 1 item"
+    assert "- GI WHITE" in text
+    assert "https://flat.example.com/collections/all?sort_by=created-descending" in text
+    assert "https://flat.example.com/collections/winter" in text
+
+
+INDEX = (
+    "<sitemapindex>"
+    "<sitemap><loc>https://flat.example.com/sitemap_products_1.xml?from=1&amp;to=2</loc></sitemap>"
+    "<sitemap><loc>https://flat.example.com/sitemap_collections_1.xml</loc></sitemap>"
+    "</sitemapindex>"
+)
+FLAT_SITEMAP_URL = "https://flat.example.com/sitemap.xml"
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_a_sitemap_index_is_followed_to_its_children(mock_get, mock_state, mock_put, mock_send):
+    mock_get.side_effect = [
+        _response(INDEX),
+        _response(_sitemap(_url("https://flat.example.com/products/gi-white", "GI WHITE"))),
+        _response(_sitemap(_url("https://flat.example.com/collections/winter"))),
+    ]
+    mock_state.return_value = _seen("https://flat.example.com/collections/winter")
+
+    with _settings(sitemaps=FLAT_SITEMAP_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {FLAT_SITEMAP_URL: "notified 1"}
+    fetched = [call[0][0] for call in mock_get.call_args_list]
+    assert fetched == [
+        FLAT_SITEMAP_URL,
+        "https://flat.example.com/sitemap_products_1.xml?from=1&to=2",
+        "https://flat.example.com/sitemap_collections_1.xml",
+    ]
+    assert "- GI WHITE" in mock_send.call_args[0][1]
+    assert len(mock_put.call_args[1]["seen"]) == 2
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data", return_value=None)
+@patch(f"{MODULE}.requests.get")
+def test_a_failed_child_sitemap_skips_the_site(mock_get, mock_state, mock_put, mock_send):
+    mock_get.side_effect = [_response(INDEX), RuntimeError("timeout")]
+
+    with _settings(sitemaps=FLAT_SITEMAP_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {FLAT_SITEMAP_URL: "error"}
+    mock_put.assert_not_called()
+    mock_send.assert_not_called()
+
+
 def test_build_message_groups_by_section_and_links_it():
     text = build_message(
         "shop.example.com",

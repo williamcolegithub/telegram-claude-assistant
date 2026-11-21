@@ -244,7 +244,7 @@ Resources:
       FunctionName: !Sub sms-assistant-release-watch-${Environment}
       Handler: handlers.release_watch.lambda_handler
       CodeUri: src/
-      Timeout: 60
+      Timeout: 180
       Environment:
         Variables:
           TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"

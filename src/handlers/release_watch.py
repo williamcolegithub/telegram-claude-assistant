@@ -24,10 +24,19 @@ USER_AGENT = "release-watch/1.0"
 MAX_GROUPS = 6
 MAX_TITLES_PER_GROUP = 8
 
+# A sitemap can be an index that points at child sitemaps. Follow this many.
+MAX_CHILD_SITEMAPS = 25
+
+# Stores that keep every product under /products/ have no section page to
+# link, so the text links the whole catalogue, newest first.
+FLAT_PRODUCT_SECTION = "products"
+NEWEST_FIRST_PATH = "collections/all?sort_by=created-descending"
+
 _URL_BLOCK = re.compile(r"<url>(.*?)</url>", re.S)
 _LOC = re.compile(r"<loc>([^<]+)</loc>")
 _IMAGE_FILE = re.compile(r"\.(png|jpe?g|gif|webp|avif|heic|tiff?)$", re.I)
 _IMAGE_TITLE = re.compile(r"<image:title>(.*?)</image:title>", re.S)
+_CHILD_SITEMAP = re.compile(r"<sitemap>\s*<loc>([^<]+)</loc>", re.S)
 
 
 def lambda_handler(event, context):
@@ -67,11 +76,7 @@ def _check_site(sitemap_url):
     host = urlparse(sitemap_url).netloc
     state_id = f"watch#{host}"
 
-    response = requests.get(
-        sitemap_url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT_SECONDS
-    )
-    response.raise_for_status()
-    pages = parse_sitemap(response.text)
+    pages = fetch_pages(sitemap_url)
 
     # An empty or broken sitemap must never be read as "everything is new later".
     if not pages:
@@ -109,6 +114,36 @@ def _check_site(sitemap_url):
     return "send failed"
 
 
+def _fetch(url):
+    response = requests.get(
+        url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT_SECONDS
+    )
+    response.raise_for_status()
+    return response.text
+
+
+def fetch_pages(sitemap_url):
+    """Every (url, title) a sitemap lists, following one level of index.
+
+    A child sitemap that fails raises, so the whole site is skipped this run.
+    A partial read on the first run would make the missing pages look new later.
+    """
+    text = _fetch(sitemap_url)
+    children = [html.unescape(loc).strip() for loc in _CHILD_SITEMAP.findall(text)]
+    if not children:
+        return parse_sitemap(text)
+
+    if len(children) > MAX_CHILD_SITEMAPS:
+        logger.warning(
+            "%s lists %d child sitemaps; reading the first %d",
+            sitemap_url, len(children), MAX_CHILD_SITEMAPS,
+        )
+    pages = []
+    for child in children[:MAX_CHILD_SITEMAPS]:
+        pages.extend(parse_sitemap(_fetch(child)))
+    return pages
+
+
 def _save(state_id, keys):
     put_user_data(state_id, STATE_TYPE, seen=keys, updated_at=now_utc().isoformat())
 
@@ -125,21 +160,28 @@ def parse_sitemap(xml_text):
         loc = _LOC.search(block)
         if not loc:
             continue
+        url = html.unescape(loc.group(1)).strip()
         title = _IMAGE_TITLE.search(block)
-        pages.append(
-            (html.unescape(loc.group(1)).strip(), _product_title(title.group(1) if title else ""))
-        )
+        pages.append((url, _product_title(url, title.group(1) if title else "")))
     return pages
 
 
-def _product_title(image_title):
+def _is_flat_product(url):
+    return urlparse(url).path.startswith(f"/{FLAT_PRODUCT_SECTION}/")
+
+
+def _product_title(url, image_title):
     """Pull the product name out of a store image title.
 
-    Store sitemaps label images "Collection - Product name - file.png", and
-    sometimes leave the file name off. Anything in another shape gives "",
+    Stores with /products/ pages label the image with the product name alone.
+    Stores with sections label images "Collection - Product name - file.png",
+    and sometimes leave the file name off. Anything in another shape gives "",
     and the caller falls back to the URL.
     """
-    parts = [part.strip() for part in html.unescape(image_title).split(" - ")]
+    text = " ".join(html.unescape(image_title).split())
+    if _is_flat_product(url):
+        return text
+    parts = [part.strip() for part in text.split(" - ")]
     if len(parts) > 2 and _IMAGE_FILE.search(parts[-1]):
         parts = parts[:-1]
     if len(parts) < 2:
@@ -158,7 +200,7 @@ def build_message(host, new_pages):
     other_pages = []
     for url, title in new_pages:
         path = urlparse(url).path.strip("/")
-        if "/p/" in f"/{path}/":
+        if _is_flat_product(url) or "/p/" in f"/{path}/":
             section = path.split("/", 1)[0]
             groups.setdefault(section, []).append(title or _title_from_url(url))
         else:
@@ -179,7 +221,8 @@ def build_message(host, new_pages):
         lines.extend(f"- {title}" for title in distinct[:MAX_TITLES_PER_GROUP])
         if len(distinct) > MAX_TITLES_PER_GROUP:
             lines.append(f"and {len(distinct) - MAX_TITLES_PER_GROUP} more")
-        lines.append(f"https://{host}/{section}")
+        link = NEWEST_FIRST_PATH if section == FLAT_PRODUCT_SECTION else section
+        lines.append(f"https://{host}/{link}")
     if len(shown) > MAX_GROUPS:
         lines.append("")
         lines.append(f"Plus {len(shown) - MAX_GROUPS} more sections.")
