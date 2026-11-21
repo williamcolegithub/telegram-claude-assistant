@@ -28,9 +28,8 @@ MAX_TITLES_PER_GROUP = 8
 MAX_CHILD_SITEMAPS = 25
 
 # Stores that keep every product under /products/ have no section page to
-# link, so the text links the whole catalogue, newest first.
+# link, so the text links each new product directly.
 FLAT_PRODUCT_SECTION = "products"
-NEWEST_FIRST_PATH = "collections/all?sort_by=created-descending"
 
 _URL_BLOCK = re.compile(r"<url>(.*?)</url>", re.S)
 _LOC = re.compile(r"<loc>([^<]+)</loc>")
@@ -119,7 +118,24 @@ def _fetch(url):
         url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT_SECONDS
     )
     response.raise_for_status()
-    return response.text
+    # Sitemaps are UTF-8. Some stores send no charset, and then requests
+    # guesses one; a wrong guess would garble titles and change fingerprints.
+    return response.content.decode("utf-8", errors="replace")
+
+
+def _fetch_fresh(url):
+    """Fetch a sitemap past the store's page cache.
+
+    Some stores serve a sitemap copy that is hours old, and skip that cache
+    when the address carries a query. If a store rejects the extra query,
+    fall back to the plain address.
+    """
+    separator = "&" if "?" in url else "?"
+    try:
+        return _fetch(f"{url}{separator}fresh={int(now_utc().timestamp())}")
+    except requests.RequestException:
+        logger.warning("Fresh fetch failed for %s; trying the plain address", url)
+        return _fetch(url)
 
 
 def fetch_pages(sitemap_url):
@@ -128,7 +144,7 @@ def fetch_pages(sitemap_url):
     A child sitemap that fails raises, so the whole site is skipped this run.
     A partial read on the first run would make the missing pages look new later.
     """
-    text = _fetch(sitemap_url)
+    text = _fetch_fresh(sitemap_url)
     children = [html.unescape(loc).strip() for loc in _CHILD_SITEMAP.findall(text)]
     if not children:
         return parse_sitemap(text)
@@ -202,11 +218,11 @@ def build_message(host, new_pages):
         path = urlparse(url).path.strip("/")
         if _is_flat_product(url) or "/p/" in f"/{path}/":
             section = path.split("/", 1)[0]
-            groups.setdefault(section, []).append(title or _title_from_url(url))
+            groups.setdefault(section, []).append((title or _title_from_url(url), url))
         else:
             other_pages.append(url)
 
-    product_count = sum(len(titles) for titles in groups.values())
+    product_count = sum(len(items) for items in groups.values())
     if product_count:
         noun = "item" if product_count == 1 else "items"
         lines = [f"New on {host}: {product_count} {noun}"]
@@ -214,15 +230,20 @@ def build_message(host, new_pages):
         lines = [f"New on {host}"]
 
     shown = sorted(groups.items(), key=lambda pair: -len(pair[1]))
-    for section, titles in shown[:MAX_GROUPS]:
+    for section, items in shown[:MAX_GROUPS]:
+        flat = section == FLAT_PRODUCT_SECTION
         lines.append("")
-        lines.append(f"{section} ({len(titles)})")
-        distinct = list(dict.fromkeys(titles))
-        lines.extend(f"- {title}" for title in distinct[:MAX_TITLES_PER_GROUP])
+        lines.append(f"{section} ({len(items)})")
+        # One line per product name; the first page with that name is linked.
+        distinct = list({title: url for title, url in reversed(items)}.items())[::-1]
+        for title, url in distinct[:MAX_TITLES_PER_GROUP]:
+            lines.append(f"- {title}")
+            if flat:
+                lines.append(url)
         if len(distinct) > MAX_TITLES_PER_GROUP:
             lines.append(f"and {len(distinct) - MAX_TITLES_PER_GROUP} more")
-        link = NEWEST_FIRST_PATH if section == FLAT_PRODUCT_SECTION else section
-        lines.append(f"https://{host}/{link}")
+        if not flat:
+            lines.append(f"https://{host}/{section}")
     if len(shown) > MAX_GROUPS:
         lines.append("")
         lines.append(f"Plus {len(shown) - MAX_GROUPS} more sections.")

@@ -1,6 +1,8 @@
 import os
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from handlers.release_watch import (
     _key,
     build_message,
@@ -42,7 +44,7 @@ def _settings(sitemaps=SITEMAP_URL, owners="111222333"):
 
 def _response(text):
     response = MagicMock()
-    response.text = text
+    response.content = text.encode("utf-8")
     return response
 
 
@@ -91,7 +93,7 @@ def test_flat_product_pages_use_the_whole_image_title():
     assert pages == [("https://flat.example.com/products/gi-white", "A&P x GI - WHITE")]
 
 
-def test_flat_products_link_the_catalogue_newest_first():
+def test_flat_products_link_each_product():
     text = build_message(
         "flat.example.com",
         [
@@ -102,7 +104,7 @@ def test_flat_products_link_the_catalogue_newest_first():
 
     assert text.splitlines()[0] == "New on flat.example.com: 1 item"
     assert "- GI WHITE" in text
-    assert "https://flat.example.com/collections/all?sort_by=created-descending" in text
+    assert "- GI WHITE\nhttps://flat.example.com/products/gi-white" in text
     assert "https://flat.example.com/collections/winter" in text
 
 
@@ -132,8 +134,8 @@ def test_a_sitemap_index_is_followed_to_its_children(mock_get, mock_state, mock_
 
     assert result["results"] == {FLAT_SITEMAP_URL: "notified 1"}
     fetched = [call[0][0] for call in mock_get.call_args_list]
-    assert fetched == [
-        FLAT_SITEMAP_URL,
+    assert fetched[0].startswith(FLAT_SITEMAP_URL + "?fresh=")
+    assert fetched[1:] == [
         "https://flat.example.com/sitemap_products_1.xml?from=1&to=2",
         "https://flat.example.com/sitemap_collections_1.xml",
     ]
@@ -317,6 +319,38 @@ def test_one_site_failing_does_not_stop_the_next(mock_get, _state, mock_put, _se
         "https://down.example.com/sitemap.xml": "error",
         SITEMAP_URL: "seeded",
     }
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data", return_value=None)
+@patch(f"{MODULE}.requests.get")
+def test_a_store_that_rejects_the_fresh_query_is_read_plainly(mock_get, _state, mock_put, _send):
+    mock_get.side_effect = [requests.HTTPError("400"), _response(_sitemap(OLD_TEE))]
+
+    with _settings():
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SITEMAP_URL: "seeded"}
+    fetched = [call[0][0] for call in mock_get.call_args_list]
+    assert fetched[0].startswith(SITEMAP_URL + "?fresh=")
+    assert fetched[1] == SITEMAP_URL
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_accented_titles_are_read_as_utf8(mock_get, mock_state, mock_put, mock_send):
+    mock_get.return_value = _response(
+        _sitemap(_url("https://flat.example.com/products/hoodie", "APPLIQUÉ HOODIE"))
+    )
+    mock_state.return_value = _seen("https://flat.example.com/products/other")
+
+    with _settings(sitemaps=FLAT_SITEMAP_URL):
+        lambda_handler({}, None)
+
+    assert "- APPLIQUÉ HOODIE" in mock_send.call_args[0][1]
 
 
 @patch(f"{MODULE}.requests.get")
