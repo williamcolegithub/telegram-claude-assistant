@@ -3,7 +3,7 @@ import html
 import logging
 import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -30,6 +30,9 @@ MAX_CHILD_SITEMAPS = 25
 # Stores that keep every product under /products/ have no section page to
 # link, so the text links each new product directly.
 FLAT_PRODUCT_SECTION = "products"
+
+# Product pages opened per text to find the link that works in a browser.
+MAX_LINK_LOOKUPS = 8
 
 _URL_BLOCK = re.compile(r"<url>(.*?)</url>", re.S)
 _LOC = re.compile(r"<loc>([^<]+)</loc>")
@@ -100,7 +103,7 @@ def _check_site(sitemap_url):
         return "no change"
 
     logger.info("%d new pages on %s", len(new_pages), host)
-    message = build_message(host, new_pages)
+    message = build_message(host, _with_store_links(new_pages))
 
     sent = 0
     for chat_id in _owner_chat_ids():
@@ -180,6 +183,43 @@ def fetch_pages(sitemap_url):
     return pages
 
 
+def _with_store_links(pages):
+    """Swap sitemap product addresses for the links the store itself uses.
+
+    Only the first few products are looked up, so a big drop stays quick.
+    """
+    linked = []
+    lookups = 0
+    for url, title in pages:
+        if _is_flat_product(url) and lookups < MAX_LINK_LOOKUPS:
+            lookups += 1
+            url = _store_link(url)
+        linked.append((url, title))
+    return linked
+
+
+def _store_link(url):
+    """The address a product page uses for itself, or the given one.
+
+    Some stores list /products/name in the sitemap, but in a browser that
+    address bounces to the home page. Only the form the store links to
+    itself, such as /us/products/name?Size=S, opens the product.
+    """
+    parsed = urlparse(url)
+    own_link = re.compile(
+        r"href=[\"']([^\"'#]*" + re.escape(parsed.path) + r"(?:\?[^\"'#]*)?)[\"'#]"
+    )
+    try:
+        match = own_link.search(_fetch(url))
+    except Exception:
+        logger.warning("Could not read %s; texting the sitemap address", url)
+        return url
+    if not match:
+        return url
+    link = urljoin(url, html.unescape(match.group(1)))
+    return link if urlparse(link).netloc == parsed.netloc else url
+
+
 def _save(state_id, keys):
     put_user_data(state_id, STATE_TYPE, seen=keys, updated_at=now_utc().isoformat())
 
@@ -217,7 +257,8 @@ def parse_feed(xml_text):
 
 
 def _is_flat_product(url):
-    return urlparse(url).path.startswith(f"/{FLAT_PRODUCT_SECTION}/")
+    # A store's own link can carry a region first, as in /us/products/name.
+    return f"/{FLAT_PRODUCT_SECTION}/" in urlparse(url).path
 
 
 def _product_title(url, image_title):
@@ -251,7 +292,7 @@ def build_message(host, new_pages):
     for url, title in new_pages:
         path = urlparse(url).path.strip("/")
         if _is_flat_product(url) or "/p/" in f"/{path}/":
-            section = path.split("/", 1)[0]
+            section = FLAT_PRODUCT_SECTION if _is_flat_product(url) else path.split("/", 1)[0]
             groups.setdefault(section, []).append((title or _title_from_url(url), url))
         else:
             other_pages.append(url)

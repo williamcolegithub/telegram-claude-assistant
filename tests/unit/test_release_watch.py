@@ -139,6 +139,8 @@ def test_a_sitemap_index_is_followed_to_its_children(mock_get, mock_state, mock_
     assert fetched[1:] == [
         "https://flat.example.com/sitemap_products_1.xml?from=1&to=2",
         "https://flat.example.com/sitemap_collections_1.xml",
+        # The new product's page, read for the link that works in a browser.
+        "https://flat.example.com/products/gi-white",
     ]
     assert "- GI WHITE" in mock_send.call_args[0][1]
     assert len(mock_put.call_args[1]["seen"]) == 2
@@ -427,3 +429,47 @@ def test_no_sites_configured_does_nothing(mock_get):
 
     assert result == {"statusCode": 200, "results": {}}
     mock_get.assert_not_called()
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_text_uses_the_link_the_product_page_gives_itself(
+    mock_get, mock_state, mock_put, mock_send
+):
+    # The sitemap address bounces to the home page in a browser on some stores.
+    product = "https://flat.example.com/products/ranch-tee"
+    mock_state.return_value = _seen("https://flat.example.com/products/other")
+    mock_get.side_effect = [
+        _response(_sitemap(_url(product, "RANCH TEE"))),
+        _response('<a href="/us/products/ranch-tee?Size=S&amp;Color=BLUE">Blue</a>'),
+    ]
+
+    with _settings(sitemaps="https://flat.example.com/sitemap.xml"):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {"https://flat.example.com/sitemap.xml": "notified 1"}
+    text = mock_send.call_args[0][1]
+    assert "- RANCH TEE\nhttps://flat.example.com/us/products/ranch-tee?Size=S&Color=BLUE" in text
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_text_keeps_the_sitemap_link_when_the_product_page_will_not_load(
+    mock_get, mock_state, mock_put, mock_send
+):
+    product = "https://flat.example.com/products/ranch-tee"
+    mock_state.return_value = _seen("https://flat.example.com/products/other")
+    mock_get.side_effect = [
+        _response(_sitemap(_url(product, "RANCH TEE"))),
+        requests.ConnectionError("blocked"),
+    ]
+
+    with _settings(sitemaps="https://flat.example.com/sitemap.xml"):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {"https://flat.example.com/sitemap.xml": "notified 1"}
+    assert f"- RANCH TEE\n{product}" in mock_send.call_args[0][1]
