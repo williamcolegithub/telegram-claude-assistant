@@ -42,15 +42,25 @@ _CHILD_SITEMAP = re.compile(r"<sitemap>\s*<loc>([^<]+)</loc>", re.S)
 _FEED_ENTRY = re.compile(r"<entry>(.*?)</entry>", re.S)
 _FEED_LINK = re.compile(r"<link\b[^>]*\bhref=[\"']([^\"']+)[\"']")
 _FEED_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.S)
+_SHOP_ITEM = re.compile(r"<div\s+class=\"(product-list-item(?:\s[^\"]*)?)\"")
+_SHOP_LINK = re.compile(
+    r"class=\"product-list-item-link\"\s+href=[\"']?([^\s\"'>]+)[\"']?"
+    r"(?:\s+aria-label=\"([^\"]*)\")?"
+)
+
+# Added to a shop-page product's address while it can be bought, so a product
+# shown early as sold out still counts as new the day it goes on sale.
+BUYABLE_MARK = "#buyable"
 
 
 def lambda_handler(event, context):
     """Text the owner when a watched store lists pages it did not list before.
 
-    Runs on a schedule. Each watched address is a sitemap or a store's Atom
-    feed (for example a "new releases" collection feed). The first run for an
-    address only records what is there; later runs report what was added. One
-    address failing never stops the others.
+    Runs on a schedule. Each watched address is a sitemap, a store's Atom
+    feed (for example a "new releases" collection feed), or a shop page such
+    as a store's home page. The first run for an address only records what is
+    there; later runs report what was added. One address failing never stops
+    the others.
     """
     results = {}
     for sitemap_url in _sitemap_urls():
@@ -98,7 +108,11 @@ def _check_site(sitemap_url):
         return "seeded"
 
     seen = set(state.get("seen") or [])
-    new_pages = [page for key, page in current.items() if key not in seen]
+    # A product that is both new and buyable shows up twice; text it once.
+    new_pages = list({
+        url.removesuffix(BUYABLE_MARK): (url.removesuffix(BUYABLE_MARK), title)
+        for key, (url, title) in current.items() if key not in seen
+    }.values())
     if not new_pages:
         return "no change"
 
@@ -168,6 +182,8 @@ def fetch_pages(sitemap_url):
     text = _fetch_fresh(sitemap_url)
     if "<feed" in text and "<entry>" in text:
         return parse_feed(text)
+    if _SHOP_ITEM.search(text):
+        return parse_shop_page(text, sitemap_url)
     children = [html.unescape(loc).strip() for loc in _CHILD_SITEMAP.findall(text)]
     if not children:
         return parse_sitemap(text)
@@ -253,6 +269,29 @@ def parse_feed(xml_text):
         title = _FEED_TITLE.search(entry)
         text = " ".join(html.unescape(title.group(1)).split()) if title else ""
         pages.append((html.unescape(link.group(1)).strip(), text))
+    return pages
+
+
+def parse_shop_page(page_html, page_url):
+    """Return (url, title) for every product shown on a shop page.
+
+    A store can put product pages in its sitemap days before the drop, so the
+    sitemap alone misses the release. The shop page shows what is on sale
+    now. A product that can be bought is listed a second time with a mark on
+    its address, so going from sold out to on sale also counts as new.
+    """
+    pages = []
+    chunks = _SHOP_ITEM.split(page_html or "")
+    # split() gives: text, classes, text, classes, text, ...
+    for classes, chunk in zip(chunks[1::2], chunks[2::2]):
+        link = _SHOP_LINK.search(chunk)
+        if not link:
+            continue
+        url = urljoin(page_url, html.unescape(link.group(1)))
+        title = " ".join(html.unescape(link.group(2) or "").split())
+        pages.append((url, title))
+        if "sold-out" not in classes.split():
+            pages.append((url + BUYABLE_MARK, title))
     return pages
 
 

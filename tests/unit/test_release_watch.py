@@ -8,6 +8,7 @@ from handlers.release_watch import (
     build_message,
     lambda_handler,
     parse_feed,
+    parse_shop_page,
     parse_sitemap,
 )
 
@@ -473,3 +474,93 @@ def test_text_keeps_the_sitemap_link_when_the_product_page_will_not_load(
 
     assert result["results"] == {"https://flat.example.com/sitemap.xml": "notified 1"}
     assert f"- RANCH TEE\n{product}" in mock_send.call_args[0][1]
+
+
+SHOP_URL = "https://shop.example.com/"
+
+
+def _item(slug, title, sold_out=False):
+    classes = "product-list-item sold-out" if sold_out else "product-list-item"
+    return (
+        f'<div   class="{classes}"   data-product-id="1" >'
+        f'<a class="product-list-item-link" href=/fall/p/{slug} aria-label="{title}">'
+        f'<div class="product-list-item-title">{title}</div></a>'
+        f'<a href="/fall/p/{slug}" class="sqs-add-to-cart-button-wrapper">View</a></div>'
+    )
+
+
+def _shop(*items):
+    return "<html><body>" + "".join(items) + "</body></html>"
+
+
+def test_parse_shop_page_lists_products_and_marks_the_buyable_ones():
+    pages = parse_shop_page(
+        _shop(_item("tee", "Logo Tee", sold_out=True), _item("hat", "Wool &amp; Hat")), SHOP_URL
+    )
+
+    assert pages == [
+        ("https://shop.example.com/fall/p/tee", "Logo Tee"),
+        ("https://shop.example.com/fall/p/hat", "Wool & Hat"),
+        ("https://shop.example.com/fall/p/hat#buyable", "Wool & Hat"),
+    ]
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_shop_page_texts_when_a_product_shown_early_goes_on_sale(
+    mock_get, mock_state, mock_put, mock_send
+):
+    # Both products were on the page before, shown as sold out.
+    mock_state.return_value = _seen(
+        "https://shop.example.com/fall/p/tee", "https://shop.example.com/fall/p/hat"
+    )
+    mock_get.return_value = _response(
+        _shop(_item("tee", "Logo Tee", sold_out=True), _item("hat", "Wool Hat"))
+    )
+
+    with _settings(sitemaps=SHOP_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SHOP_URL: "notified 1"}
+    text = mock_send.call_args[0][1]
+    assert "New on shop.example.com: 1 item" in text
+    assert "- Wool Hat" in text
+    assert "Logo Tee" not in text
+    assert "#buyable" not in text
+    assert mock_put.call_args[0][0] == "watch#shop.example.com/"
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_shop_page_counts_a_new_buyable_product_once(mock_get, mock_state, mock_put, mock_send):
+    mock_state.return_value = _seen("https://shop.example.com/fall/p/tee")
+    mock_get.return_value = _response(
+        _shop(_item("tee", "Logo Tee", sold_out=True), _item("hat", "Wool Hat"))
+    )
+
+    with _settings(sitemaps=SHOP_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SHOP_URL: "notified 1"}
+    assert "New on shop.example.com: 1 item" in mock_send.call_args[0][1]
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_shop_page_stays_quiet_when_a_product_sells_out(mock_get, mock_state, mock_put, mock_send):
+    mock_state.return_value = _seen(
+        "https://shop.example.com/fall/p/hat", "https://shop.example.com/fall/p/hat#buyable"
+    )
+    mock_get.return_value = _response(_shop(_item("hat", "Wool Hat", sold_out=True)))
+
+    with _settings(sitemaps=SHOP_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {SHOP_URL: "no change"}
+    mock_send.assert_not_called()

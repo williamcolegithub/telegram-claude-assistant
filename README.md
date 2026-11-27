@@ -145,6 +145,10 @@ The same setting also takes a store's Atom feed, such as a Shopify collection fe
 product pages in its sitemap days before it releases them. Each feed keeps its own
 memory, apart from the sitemap's.
 
+It also takes a Squarespace shop page, such as the store's home page
+(`https://shop.example.com/`). The watcher texts when a product first shows on that
+page, and again the first time a product shown as sold out can be bought.
+
 ### The scripts
 
 - `scripts/setup_dev.sh` — create `.venv` and install `requirements-dev.txt`.
