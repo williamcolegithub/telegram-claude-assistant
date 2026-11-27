@@ -140,6 +140,11 @@ commas. Every ten minutes the function reads each sitemap and messages your allo
 list with any page that was not there before, grouped by store section. The first
 run only records what is already listed.
 
+The same setting also takes a store's Atom feed, such as a Shopify collection feed
+(`https://shop.example.com/collections/new-releases.atom`). Use it when a store lists
+product pages in its sitemap days before it releases them. Each feed keeps its own
+memory, apart from the sitemap's.
+
 ### The scripts
 
 - `scripts/setup_dev.sh` — create `.venv` and install `requirements-dev.txt`.

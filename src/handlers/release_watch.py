@@ -36,14 +36,18 @@ _LOC = re.compile(r"<loc>([^<]+)</loc>")
 _IMAGE_FILE = re.compile(r"\.(png|jpe?g|gif|webp|avif|heic|tiff?)$", re.I)
 _IMAGE_TITLE = re.compile(r"<image:title>(.*?)</image:title>", re.S)
 _CHILD_SITEMAP = re.compile(r"<sitemap>\s*<loc>([^<]+)</loc>", re.S)
+_FEED_ENTRY = re.compile(r"<entry>(.*?)</entry>", re.S)
+_FEED_LINK = re.compile(r"<link\b[^>]*\bhref=[\"']([^\"']+)[\"']")
+_FEED_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.S)
 
 
 def lambda_handler(event, context):
     """Text the owner when a watched store lists pages it did not list before.
 
-    Runs on a schedule. Each watched site is a sitemap URL. The first run for
-    a site only records what is there; later runs report what was added. One
-    site failing never stops the others.
+    Runs on a schedule. Each watched address is a sitemap or a store's Atom
+    feed (for example a "new releases" collection feed). The first run for an
+    address only records what is there; later runs report what was added. One
+    address failing never stops the others.
     """
     results = {}
     for sitemap_url in _sitemap_urls():
@@ -73,7 +77,7 @@ def _owner_chat_ids():
 def _check_site(sitemap_url):
     """Compare one sitemap with what was seen before. Returns a short outcome."""
     host = urlparse(sitemap_url).netloc
-    state_id = f"watch#{host}"
+    state_id = _state_id(sitemap_url)
 
     pages = fetch_pages(sitemap_url)
 
@@ -113,6 +117,20 @@ def _check_site(sitemap_url):
     return "send failed"
 
 
+def _state_id(watch_url):
+    """The table row for one watched address.
+
+    A site's sitemap keeps the bare host. Anything else, such as a feed, gets
+    its own row: a store can list a product page in its sitemap days before
+    the product shows up in its release feed, and the two must not share
+    one memory or the release would look old.
+    """
+    parsed = urlparse(watch_url)
+    if parsed.path.rstrip("/").endswith("sitemap.xml"):
+        return f"watch#{parsed.netloc}"
+    return f"watch#{parsed.netloc}{parsed.path}"
+
+
 def _fetch(url):
     response = requests.get(
         url, headers={"User-Agent": USER_AGENT}, timeout=FETCH_TIMEOUT_SECONDS
@@ -145,6 +163,8 @@ def fetch_pages(sitemap_url):
     A partial read on the first run would make the missing pages look new later.
     """
     text = _fetch_fresh(sitemap_url)
+    if "<feed" in text and "<entry>" in text:
+        return parse_feed(text)
     children = [html.unescape(loc).strip() for loc in _CHILD_SITEMAP.findall(text)]
     if not children:
         return parse_sitemap(text)
@@ -179,6 +199,20 @@ def parse_sitemap(xml_text):
         url = html.unescape(loc.group(1)).strip()
         title = _IMAGE_TITLE.search(block)
         pages.append((url, _product_title(url, title.group(1) if title else "")))
+    return pages
+
+
+def parse_feed(xml_text):
+    """Return (url, title) for every entry in an Atom feed."""
+    pages = []
+    for entry in _FEED_ENTRY.findall(xml_text or ""):
+        link = _FEED_LINK.search(entry)
+        if not link:
+            continue
+        # The entry's own title comes first; variant titles follow it.
+        title = _FEED_TITLE.search(entry)
+        text = " ".join(html.unescape(title.group(1)).split()) if title else ""
+        pages.append((html.unescape(link.group(1)).strip(), text))
     return pages
 
 

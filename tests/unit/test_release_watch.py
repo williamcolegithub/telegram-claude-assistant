@@ -7,6 +7,7 @@ from handlers.release_watch import (
     _key,
     build_message,
     lambda_handler,
+    parse_feed,
     parse_sitemap,
 )
 
@@ -351,6 +352,72 @@ def test_accented_titles_are_read_as_utf8(mock_get, mock_state, mock_put, mock_s
         lambda_handler({}, None)
 
     assert "- APPLIQUÉ HOODIE" in mock_send.call_args[0][1]
+
+
+FEED_URL = "https://flat.example.com/collections/new.atom"
+
+
+def _entry(handle, title):
+    return (
+        "<entry>"
+        f"<id>https://flat.example.com/products/123</id>"
+        f'<link rel="alternate" type="text/html" href="https://flat.example.com/products/{handle}"/>'
+        f"<title>{title}</title>"
+        "<s:variant><title>Plum / Small</title></s:variant>"
+        "</entry>"
+    )
+
+
+def _feed(*entries):
+    return '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">' + "".join(entries) + "</feed>"
+
+
+def test_parse_feed_reads_links_and_the_entry_title():
+    pages = parse_feed(_feed(_entry("grapple-tee", "A&amp;P GRAPPLE TEE")))
+
+    assert pages == [("https://flat.example.com/products/grapple-tee", "A&P GRAPPLE TEE")]
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data")
+@patch(f"{MODULE}.requests.get")
+def test_a_feed_keeps_its_own_memory_apart_from_the_sitemap(
+    mock_get, mock_state, mock_put, mock_send
+):
+    # The sitemap already knows this page, but the feed has never shown it.
+    sitemap_seen = _seen("https://flat.example.com/products/grapple-tee")
+    feed_seen = _seen("https://flat.example.com/products/old-tee")
+    mock_state.side_effect = lambda state_id, _type: {
+        "watch#flat.example.com": sitemap_seen,
+        "watch#flat.example.com/collections/new.atom": feed_seen,
+    }.get(state_id)
+    mock_get.return_value = _response(
+        _feed(_entry("grapple-tee", "GRAPPLE TEE"), _entry("old-tee", "OLD TEE"))
+    )
+
+    with _settings(sitemaps=FEED_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {FEED_URL: "notified 1"}
+    text = mock_send.call_args[0][1]
+    assert "- GRAPPLE TEE\nhttps://flat.example.com/products/grapple-tee" in text
+    assert "OLD TEE" not in text
+    assert mock_put.call_args[0][0] == "watch#flat.example.com/collections/new.atom"
+
+
+@patch(f"{MODULE}.send_telegram_message")
+@patch(f"{MODULE}.put_user_data")
+@patch(f"{MODULE}.get_user_data", return_value=None)
+@patch(f"{MODULE}.requests.get")
+def test_first_run_for_a_feed_records_and_sends_nothing(mock_get, _state, mock_put, mock_send):
+    mock_get.return_value = _response(_feed(_entry("grapple-tee", "GRAPPLE TEE")))
+
+    with _settings(sitemaps=FEED_URL):
+        result = lambda_handler({}, None)
+
+    assert result["results"] == {FEED_URL: "seeded"}
+    mock_send.assert_not_called()
 
 
 @patch(f"{MODULE}.requests.get")
