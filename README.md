@@ -103,7 +103,7 @@ the bot says so and says how long it was quiet.
 
 The base address is the `HeartbeatUrl` stack output. The secret is in the parameter
 store at `/sms-assistant/heartbeat-secret`. Names are lowercase letters, digits and
-dashes, up to 40 characters. Example cron line on the machine:
+dashes, up to 40 characters. Example call from the machine:
 
 ```bash
 curl -m 10 -s -X POST -H "x-heartbeat-secret: $HEARTBEAT_SECRET" "$HEARTBEAT_URL/my-mac"
