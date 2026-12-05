@@ -48,6 +48,16 @@ _SHOP_LINK = re.compile(
     r"(?:\s+aria-label=\"([^\"]*)\")?"
 )
 
+# One row per watched address counts the runs in a row that could not read it.
+HEALTH_TYPE = "watch_health"
+
+# Six failed runs in a row, ten minutes apart, is about an hour.
+FAILURE_ALERT_RUNS = 6
+
+# Outcomes that mean the address could not be read. "send failed" is not one:
+# the store was read fine.
+READ_FAILURES = ("error", "empty")
+
 # Added to a shop-page product's address while it can be bought, so a product
 # shown early as sold out still counts as new the day it goes on sale.
 BUYABLE_MARK = "#buyable"
@@ -69,6 +79,10 @@ def lambda_handler(event, context):
         except Exception:
             logger.exception("Release watch failed for %s", sitemap_url)
             results[sitemap_url] = "error"
+        try:
+            _track_health(sitemap_url, results[sitemap_url])
+        except Exception:
+            logger.exception("Release watch health check failed for %s", sitemap_url)
 
     return {"statusCode": 200, "results": results}
 
@@ -85,6 +99,65 @@ def _owner_chat_ids():
     if not chat_ids:
         logger.warning("TELEGRAM_ALLOWED_CHAT_IDS is empty — nobody to notify")
     return chat_ids
+
+
+def _track_health(watch_url, outcome):
+    """Text the owners once when an address keeps failing, and once when it is back.
+
+    Writes only when the stored count or flag changes.
+    """
+    state_id = _state_id(watch_url)
+    row = get_user_data(state_id, HEALTH_TYPE) or {}
+    failures = int(row.get("failures") or 0)
+    alerted = bool(row.get("alerted"))
+    place = _display_address(watch_url)
+
+    if outcome not in READ_FAILURES:
+        if alerted:
+            _text_owners(f"Release watch is reading {place} again.")
+        if failures or alerted:
+            _save_health(state_id, 0, False)
+        return
+
+    # Already told; stay quiet and leave the row alone until it works again.
+    if alerted:
+        return
+
+    failures += 1
+    if failures >= FAILURE_ALERT_RUNS:
+        message = (
+            f"Release watch can't read {place}. It has failed {failures} checks "
+            "in a row, about an hour. New items there may be missed until it "
+            "works again."
+        )
+        # Only mark it once someone was told, so a failed send retries.
+        alerted = _text_owners(message) > 0
+    _save_health(state_id, failures, alerted)
+
+
+def _text_owners(message):
+    """Send one text to every owner. Returns how many sends worked."""
+    sent = 0
+    for chat_id in _owner_chat_ids():
+        try:
+            send_telegram_message(chat_id, message)
+            sent += 1
+        except Exception:
+            logger.exception("Could not send release watch text to chat_id=%s", chat_id)
+    return sent
+
+
+def _save_health(state_id, failures, alerted):
+    put_user_data(
+        state_id, HEALTH_TYPE,
+        failures=failures, alerted=alerted, updated_at=now_utc().isoformat(),
+    )
+
+
+def _display_address(watch_url):
+    """The address as host and path, without the scheme."""
+    parsed = urlparse(watch_url)
+    return f"{parsed.netloc}{parsed.path}"
 
 
 def _check_site(sitemap_url):
