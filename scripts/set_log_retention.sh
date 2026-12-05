@@ -29,6 +29,10 @@ LOG_GROUPS=(
   "/aws/lambda/sms-assistant-telegram-inbound-${ENVIRONMENT}"
   "/aws/lambda/sms-assistant-outbound-${ENVIRONMENT}"
   "/aws/lambda/sms-assistant-registration-status-${ENVIRONMENT}"
+  "/aws/lambda/sms-assistant-release-watch-${ENVIRONMENT}"
+  "/aws/lambda/sms-assistant-health-alarm-${ENVIRONMENT}"
+  "/aws/lambda/sms-assistant-heartbeat-${ENVIRONMENT}"
+  "/aws/lambda/sms-assistant-heartbeat-check-${ENVIRONMENT}"
 )
 
 for LOG_GROUP in "${LOG_GROUPS[@]}"; do

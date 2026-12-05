@@ -261,6 +261,242 @@ Resources:
             Description: "Check watched store sitemaps for new pages"
             Enabled: true
 
+  # --- Health alerts: alarms and heartbeats ---
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub sms-assistant-alerts-${Environment}
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  HealthAlarmFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-health-alarm-${Environment}
+      Handler: handlers.health.alarm_handler
+      CodeUri: src/
+      Timeout: 30
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+          TELEGRAM_ALLOWED_CHAT_IDS: !Ref AllowedTelegramChatIds
+      Events:
+        AlertTopicEvent:
+          Type: SNS
+          Properties:
+            Topic: !Ref AlertTopic
+
+  HeartbeatFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-heartbeat-${Environment}
+      Handler: handlers.health.heartbeat_handler
+      CodeUri: src/
+      Timeout: 15
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+          TELEGRAM_ALLOWED_CHAT_IDS: !Ref AllowedTelegramChatIds
+          HEARTBEAT_SECRET: "{{resolve:ssm:/sms-assistant/heartbeat-secret}}"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserDataTable
+      Events:
+        Heartbeat:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TelegramApi
+            Path: /heartbeat/{name}
+            Method: POST
+
+  HeartbeatCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub sms-assistant-heartbeat-check-${Environment}
+      Handler: handlers.health.heartbeat_check_handler
+      CodeUri: src/
+      Timeout: 30
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN: "{{resolve:ssm:/sms-assistant/telegram-bot-token}}"
+          TELEGRAM_ALLOWED_CHAT_IDS: !Ref AllowedTelegramChatIds
+          HEARTBEAT_SECRET: "{{resolve:ssm:/sms-assistant/heartbeat-secret}}"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserDataTable
+      Events:
+        HeartbeatCheckSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(10 minutes)
+            Description: "Text the owner when a machine stops checking in"
+            Enabled: true
+
+  # One alarm per function: any error in 15 minutes texts the owner.
+
+  InboundSMSErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-inbound-errors-${Environment}
+      AlarmDescription: "InboundSMSFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref InboundSMSFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  OutboundSMSErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-outbound-errors-${Environment}
+      AlarmDescription: "OutboundSMSFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OutboundSMSFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  TelegramInboundErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-telegram-inbound-errors-${Environment}
+      AlarmDescription: "TelegramInboundFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TelegramInboundFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  RegistrationStatusErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-registration-status-errors-${Environment}
+      AlarmDescription: "RegistrationStatusFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RegistrationStatusFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  ReleaseWatchErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-release-watch-errors-${Environment}
+      AlarmDescription: "ReleaseWatchFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ReleaseWatchFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  HeartbeatErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-heartbeat-errors-${Environment}
+      AlarmDescription: "HeartbeatFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HeartbeatFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  HeartbeatCheckErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub sms-assistant-heartbeat-check-errors-${Environment}
+      AlarmDescription: "HeartbeatCheckFunction raised an error"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HeartbeatCheckFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
 Outputs:
   InboundSMSTopicArn:
     Description: SNS Topic ARN for two-way SMS configuration
@@ -277,3 +513,6 @@ Outputs:
   TelegramInboundFunctionArn:
     Description: Telegram inbound Lambda function ARN
     Value: !GetAtt TelegramInboundFunction.Arn
+  HeartbeatUrl:
+    Description: Base URL for heartbeats. POST to <this>/<name>.
+    Value: !Sub "https://${TelegramApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/heartbeat"

@@ -6,7 +6,8 @@
 # The deploy settings live here rather than in samconfig.toml because
 # samconfig.toml is not tracked by git.
 #
-# Steps: unit tests, create the webhook secret if missing, build, deploy,
+# Steps: unit tests, create the webhook and heartbeat secrets if missing
+# (setup_webhook_secret.sh, setup_heartbeat_secret.sh), build, deploy,
 # then re-register the Telegram webhook so Telegram sends the current secret.
 # The inbound function rejects updates that lack the secret, so the webhook
 # step keeps the bot from going deaf after a deploy.
@@ -103,12 +104,13 @@ PARAMETER_OVERRIDES=(
   # --- Add extra parameter overrides below this line ---
 )
 
-# The template resolves the webhook secret at deploy time, so it must exist
-# first. Safe to re-run: an existing secret is left alone.
+# The template resolves the webhook and heartbeat secrets at deploy time, so they
+# must exist first. Safe to re-run: an existing secret is left alone.
 # The setup scripts read the profile, region, and stack name from the environment.
 export AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" STACK_NAME
 echo ""
 "$REPO_ROOT/scripts/setup_webhook_secret.sh"
+"$REPO_ROOT/scripts/setup_heartbeat_secret.sh"
 
 # sam build needs the Lambda runtime's Python (3.12) on PATH. Without it,
 # build inside the official Lambda container instead, which needs Docker.

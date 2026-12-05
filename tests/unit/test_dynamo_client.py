@@ -17,6 +17,7 @@ from services.dynamo_client import (
     get_conversation_history,
     get_user_profile,
     get_active_reminders,
+    get_heartbeats,
     claim_reminder,
     update_reminder_last_sent,
     put_user_data,
@@ -392,3 +393,17 @@ def test_claim_reminder_rejects_a_legacy_claim_once_migrated(dynamodb_tables):
     assert claim_reminder(
         "+15551234567", "reminder", None, {"next_fire_at": "2026-09-20T04:00:00+00:00"}
     ) is False
+
+
+def test_get_heartbeats(dynamodb_tables):
+    table = dynamodb_tables.Table("test-user-data")
+    table.put_item(Item={
+        "phone_number": "heartbeat#my-mac", "data_type": "heartbeat",
+        "active": "true", "last_seen": "2026-01-15T12:00:00+00:00",
+    })
+    table.put_item(Item={
+        "phone_number": "+15551234567", "data_type": "reminder", "active": "true",
+    })
+
+    rows = get_heartbeats()
+    assert [row["phone_number"] for row in rows] == ["heartbeat#my-mac"]

@@ -142,6 +142,26 @@ def get_active_reminders():
     return items
 
 
+def get_heartbeats():
+    """Return every heartbeat row from the ActiveRemindersIndex index."""
+    table = _user_data_table()
+    items = []
+    query_kwargs = {
+        "IndexName": "ActiveRemindersIndex",
+        "KeyConditionExpression": (
+            Key("data_type").eq("heartbeat") & Key("active").eq("true")
+        ),
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return items
+
+
 def update_reminder_last_sent(user_id, data_type):
     """Update the last_sent timestamp on a reminder."""
     now = datetime.now(timezone.utc).isoformat()

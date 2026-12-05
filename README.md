@@ -88,6 +88,27 @@ fixed text and cost nothing. Quiet hours do not apply to nags — you picked the
 Snoozing pushes a reminder out by N minutes and can re-arm a one-off that already
 fired. A reminder that fails to send three times is parked with `status="failed"`.
 
+### Health alerts
+
+Each Lambda function has a CloudWatch alarm on its error count. One error in 15
+minutes sends an alarm to an SNS topic, and the bot texts the owners on the allow
+list. When the alarm clears, it texts "Back to normal". The handler for these texts
+has no alarm of its own.
+
+A machine at home can also report that it is alive. It posts to the heartbeat
+address every few minutes with the shared secret. A scheduled check runs every 10
+minutes. If a machine has been quiet for more than 45 minutes
+(`HEARTBEAT_QUIET_MINUTES`), the bot texts once. When the machine checks in again,
+the bot says so and says how long it was quiet.
+
+The base address is the `HeartbeatUrl` stack output. The secret is in the parameter
+store at `/sms-assistant/heartbeat-secret`. Names are lowercase letters, digits and
+dashes, up to 40 characters. Example cron line on the machine:
+
+```bash
+curl -m 10 -s -X POST -H "x-heartbeat-secret: $HEARTBEAT_SECRET" "$HEARTBEAT_URL/my-mac"
+```
+
 ## Set it up yourself
 
 You need an AWS account, the AWS CLI with a configured profile, and the AWS SAM CLI.
@@ -156,11 +177,12 @@ page, and again the first time a product shown as sold out can be bought.
   before overwriting an existing one. Never prints it.
 - `scripts/setup_webhook_secret.sh` — create the webhook secret if it does not exist.
   The deploy script runs it. It never prints the secret.
+- `scripts/setup_heartbeat_secret.sh` — create the heartbeat secret if it does not
+  exist. The deploy script runs it. It never prints the secret.
 - `scripts/deploy.sh` — test, build, deploy, re-register the webhook.
 - `scripts/setup_telegram_webhook.sh` — register the deployed address and the secret
   with Telegram. The deploy script runs it.
-- `scripts/set_log_retention.sh` — set CloudWatch retention on the three Lambda log
-  groups. `RETENTION_DAYS` defaults to 30.
+- `scripts/set_log_retention.sh` — set CloudWatch retention on the Lambda log groups. `RETENTION_DAYS` defaults to 30.
 - `scripts/setup_phone_number.sh` — reference notes for requesting a toll-free number.
   It only prints instructions; the work happens in the AWS Console.
 - `scripts/setup_two_way_sms.sh` — link a verified phone number to the inbound topic.
