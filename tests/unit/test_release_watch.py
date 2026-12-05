@@ -1,6 +1,7 @@
 import os
 from unittest.mock import MagicMock, patch
 
+import pytest
 import requests
 
 from handlers.release_watch import (
@@ -14,6 +15,19 @@ from handlers.release_watch import (
 
 MODULE = "handlers.release_watch"
 SITEMAP_URL = "https://shop.example.com/sitemap.xml"
+
+
+@pytest.fixture(autouse=True)
+def _no_health_tracking(request):
+    """Keep the failure counter out of tests about reading stores.
+
+    The health tests, named test_health_*, run the real counter.
+    """
+    if request.node.name.startswith("test_health_"):
+        yield
+        return
+    with patch(f"{MODULE}._track_health"):
+        yield
 
 
 def _url(loc, image_title=None):
@@ -564,3 +578,128 @@ def test_shop_page_stays_quiet_when_a_product_sells_out(mock_get, mock_state, mo
 
     assert result["results"] == {SHOP_URL: "no change"}
     mock_send.assert_not_called()
+
+
+# Failure alerts. Each test runs the handler once against a stored health row.
+
+HEALTH_ID = "watch#shop.example.com"
+
+
+def _health_run(outcome_response, row, send_side_effect=None):
+    """Run the handler once with the given health row. Returns the mocks."""
+    with patch(f"{MODULE}.requests.get") as mock_get, \
+            patch(f"{MODULE}.get_user_data") as mock_state, \
+            patch(f"{MODULE}.put_user_data") as mock_put, \
+            patch(f"{MODULE}.send_telegram_message",
+                  side_effect=send_side_effect) as mock_send, \
+            _settings():
+        if isinstance(outcome_response, Exception):
+            mock_get.side_effect = outcome_response
+        else:
+            mock_get.return_value = _response(outcome_response)
+        seen = _seen("https://shop.example.com/spring/p/old-tee")
+        mock_state.side_effect = lambda _id, data_type: (
+            row if data_type == "watch_health" else seen
+        )
+        result = lambda_handler({}, None)
+    health_puts = [c for c in mock_put.call_args_list if c[0][1] == "watch_health"]
+    return result, health_puts, mock_send
+
+
+def test_health_a_healthy_run_sends_and_writes_nothing():
+    result, puts, send = _health_run(_sitemap(OLD_TEE), None)
+    assert result["results"] == {SITEMAP_URL: "no change"}
+    assert puts == []
+    send.assert_not_called()
+
+
+def test_health_failures_one_to_five_are_counted_quietly():
+    for before in range(5):
+        row = {"failures": before, "alerted": False} if before else None
+        result, puts, send = _health_run(RuntimeError("timeout"), row)
+        assert result["results"] == {SITEMAP_URL: "error"}
+        assert len(puts) == 1
+        assert puts[0][0][0] == HEALTH_ID
+        assert puts[0][1]["failures"] == before + 1
+        assert puts[0][1]["alerted"] is False
+        send.assert_not_called()
+
+
+def test_health_the_sixth_failure_texts_once_and_marks_alerted():
+    _, puts, send = _health_run(RuntimeError("timeout"), {"failures": 5, "alerted": False})
+    send.assert_called_once()
+    text = send.call_args[0][1]
+    assert "can't read shop.example.com/sitemap.xml" in text
+    assert "failed 6 checks in a row" in text
+    assert puts[0][1]["failures"] == 6
+    assert puts[0][1]["alerted"] is True
+
+
+def test_health_a_seventh_failure_stays_quiet():
+    _, puts, send = _health_run(RuntimeError("timeout"), {"failures": 6, "alerted": True})
+    send.assert_not_called()
+    assert puts == []
+
+
+def test_health_a_failed_alert_send_is_tried_again_next_run():
+    _, puts, send = _health_run(
+        RuntimeError("timeout"), {"failures": 5, "alerted": False},
+        send_side_effect=RuntimeError("telegram down"),
+    )
+    send.assert_called_once()
+    assert puts[0][1]["failures"] == 6
+    assert puts[0][1]["alerted"] is False
+
+    _, puts, send = _health_run(RuntimeError("timeout"), {"failures": 6, "alerted": False})
+    send.assert_called_once()
+    assert puts[0][1]["alerted"] is True
+
+
+def test_health_working_again_after_an_alert_texts_and_resets():
+    result, puts, send = _health_run(_sitemap(OLD_TEE), {"failures": 9, "alerted": True})
+    assert result["results"] == {SITEMAP_URL: "no change"}
+    send.assert_called_once()
+    assert send.call_args[0][1] == "Release watch is reading shop.example.com/sitemap.xml again."
+    assert puts[0][1]["failures"] == 0
+    assert puts[0][1]["alerted"] is False
+
+
+def test_health_working_again_before_an_alert_resets_quietly():
+    _, puts, send = _health_run(_sitemap(OLD_TEE), {"failures": 3, "alerted": False})
+    send.assert_not_called()
+    assert puts[0][1]["failures"] == 0
+    assert puts[0][1]["alerted"] is False
+
+
+def test_health_an_empty_read_counts_as_a_failure():
+    result, puts, _ = _health_run("<html>temporarily unavailable</html>", None)
+    assert result["results"] == {SITEMAP_URL: "empty"}
+    assert puts[0][1]["failures"] == 1
+
+
+def test_health_a_failed_release_text_is_not_a_read_failure():
+    result, puts, _ = _health_run(
+        _sitemap(OLD_TEE, NEW_HAT), {"failures": 2, "alerted": False},
+        send_side_effect=RuntimeError("telegram down"),
+    )
+    assert result["results"] == {SITEMAP_URL: "send failed"}
+    assert puts[0][1]["failures"] == 0
+
+
+def test_health_a_broken_health_row_does_not_change_the_result():
+    with patch(f"{MODULE}.requests.get") as mock_get, \
+            patch(f"{MODULE}.get_user_data") as mock_state, \
+            patch(f"{MODULE}.put_user_data"), \
+            patch(f"{MODULE}.send_telegram_message"), \
+            _settings():
+        mock_get.return_value = _response(_sitemap(OLD_TEE))
+        seen = _seen("https://shop.example.com/spring/p/old-tee")
+
+        def state(_id, data_type):
+            if data_type == "watch_health":
+                raise RuntimeError("table down")
+            return seen
+
+        mock_state.side_effect = state
+        result = lambda_handler({}, None)
+    assert result["results"] == {SITEMAP_URL: "no change"}

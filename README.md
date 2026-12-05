@@ -170,6 +170,10 @@ It also takes a Squarespace shop page, such as the store's home page
 (`https://shop.example.com/`). The watcher texts when a product first shows on that
 page, and again the first time a product shown as sold out can be bought.
 
+If the watcher can't read an address for six runs in a row, about an hour, it texts
+you once. It stays quiet while the address keeps failing, and texts once more when it
+can read the address again.
+
 ### The scripts
 
 - `scripts/setup_dev.sh` — create `.venv` and install `requirements-dev.txt`.
